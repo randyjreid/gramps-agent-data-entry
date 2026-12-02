@@ -1122,6 +1122,16 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
         if "parent" not in place:
             continue
         parent = place["parent"]
+        # ⛔ **The SHAPE first, the way ``place_type_of`` checks a ``type``.**
+        # ``check`` treats ``None`` as absent and returns, so ``parent: null``
+        # parsed, both previews rendered "inside None", and the writer refused
+        # the document inside the transaction -- after the owner approved it.
+        if not isinstance(parent, str) or not parent.strip():
+            raise GraphInvalid(
+                f"place {named!r}'s 'parent' is {parent!r}, which is not in this graph "
+                "as a place id. A 'parent' is ONE local id naming a place. Leave "
+                "'parent' out to create the place with no enclosing place."
+            )
         check(f"place {named!r}'s parent", parent, must_be="place")
         if parent == named:
             raise GraphInvalid(

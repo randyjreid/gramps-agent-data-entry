@@ -391,6 +391,35 @@ def test_b2_every_parent_refusal_fires(
     assert expected in str(refused.value), refused.value
 
 
+@pytest.mark.parametrize(
+    "parent",
+    [None, "", "   ", 0, False, [], ["pl0"], {}],
+    ids=["null", "empty", "blank", "zero", "false", "empty-list", "list", "object"],
+)
+def test_b2_a_parent_that_is_not_ONE_non_blank_id_is_refused_before_anything_else(
+    parent: Any,
+) -> None:
+    """⛔ The shape is refused before ``check``, which lets ``None`` through."""
+    with pytest.raises(document.GraphInvalid) as refused:
+        document.parse(
+            dict(places=[node("pl1", title=VALE, parent=parent), node("pl0", title=SHIRE)])
+        )
+
+    assert "'pl1'" in str(refused.value), refused.value
+    assert "ONE local id" in str(refused.value), refused.value
+
+
+def test_b2_a_null_parent_never_reaches_either_preview() -> None:
+    """⛔ The review finding: ``parent: null`` parsed and rendered "inside None",
+    then the writer refused the approved document inside the transaction."""
+    with pytest.raises(document.GraphInvalid) as refused:
+        document.parse(
+            dict(people=[node("p1", given="Anon")], places=[node("pl1", title=VALE, parent=None)])
+        )
+
+    assert "None" in str(refused.value), refused.value
+
+
 def test_b2_a_chain_of_new_places_and_an_attached_parent_are_ACCEPTED() -> None:
     """The non-vacuity partner: the refusals above are not refusing every parent."""
     parsed = document.parse(
