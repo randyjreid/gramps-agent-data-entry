@@ -748,9 +748,9 @@ def _stored(documents: Path) -> list[Path]:
 def test_a13_propose_REFUSES_an_already_cited_pair_and_stores_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gramps_live_api_mcp.server import ToolRefusal
-
     tools, documents = _tools(tmp_path, monkeypatch, [dict(citation="C0001", target="I0001")])
+    # ⛔ After _tools(), never before: its find_spec guard is what skips without mcp.
+    from gramps_live_api_mcp.server import ToolRefusal
 
     with pytest.raises(ToolRefusal) as refused:
         tools.propose_document(MOTIVATING)
