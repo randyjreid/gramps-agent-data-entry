@@ -1463,6 +1463,27 @@ def _event_line(event: dict[str, Any], named: Any, date_unreadable: bool = False
     return f"{line} -- {described}" if described else line
 
 
+def _place_where(place: dict[str, Any], name_of: Any) -> str:
+    """``  [<type>]  inside <parent>`` for a NEW place, each part only when given.
+
+    ⭐ **One copy, used by both previews**, so the dialog and the caller's preview
+    cannot describe a new place's type or enclosing place differently. The type
+    comes from ``place_type_of``, the function the parser validated it with, and
+    the parent is named by the caller's own ``name_of``: the tree's display in the
+    approval dialog, never a looked-up name in the caller's preview.
+
+    ⚠️ **Empty for a place with neither key**, so such a place renders exactly as
+    it did before either key existed.
+    """
+    out = ""
+    kind = place_type_of(place)
+    if kind is not None:
+        out += f"  [{kind}]"
+    if "parent" in place:
+        out += "  inside " + name_of(place["parent"])
+    return out
+
+
 def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     """Everything that would be written, in plain readable text.
 
@@ -1875,7 +1896,12 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             out.extend(attached_to(person.get("id"), "      "))
             out.append("")
         for place in creating_places:
-            out.append("  Place   " + str(place.get("title") or "?"))
+            # ⛔ **The type and the enclosing place are written, so they are shown.**
+            # The parent is named the way every other target is: from the tree
+            # when it exists there, from the graph when it is being created.
+            out.append(
+                "  Place   " + str(place.get("title") or "?") + _place_where(place, named_node)
+            )
             out.extend(attached_to(place.get("id"), "      "))
         for family in creating_families:
             parents = " + ".join(named_node(x) for x in (family.get("parents") or []))
@@ -2144,7 +2170,10 @@ def caller_preview(graph: Graph) -> str:
         for entry in creating_people:
             out.append(f"  person  {_named(entry)}")
         for entry in creating_places:
-            out.append(f"  place   {entry.get('title') or '?'}")
+            out.append(
+                f"  place   {entry.get('title') or '?'}"
+                + _place_where(entry, lambda local: _caller_place_name(graph, local))
+            )
         if creating_source:
             out.append(f"  source  {creating_source.get('title') or 'Untitled'}")
         out.append("")
@@ -2190,6 +2219,22 @@ def caller_preview(graph: Graph) -> str:
             "its recorded parents are not changed)"
         )
     return "\n".join(out).rstrip()
+
+
+def _caller_place_name(graph: Graph, local: Any) -> str:
+    """A parent place as the CALLER's preview names it: by Gramps ID, or by title.
+
+    ⛔ **No name it looked up**, the rule this preview is built on: an existing
+    parent is named by the ``gramps_id`` the graph carries, and the dialog shows
+    what that id is. A new parent is named by the title the graph gives it.
+    """
+    for place in graph.places:
+        if place.get("id") != local:
+            continue
+        if place.get("gramps_id"):
+            return str(place["gramps_id"])
+        return str(place.get("title") or "?")
+    return str(local)
 
 
 CREATABLE = ("people", "events", "places", "families", "citations", "notes", "sources")

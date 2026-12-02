@@ -371,7 +371,7 @@ omitting it is how you create a new record.
 "source" is one object; other groups are lists. "id" is yours to invent.
 
  people: "id","gramps_id?","given","surname","gender"
- places: "id","gramps_id?","title"
+ places: "id","gramps_id?","title","type","parent"(1 id)
  events: "id","gramps_id?","type","date","role","place"(1 id),"people"(ids),
          "family"(1 id),"description"(free text: occupation, relation to head)
  source: "id","gramps_id?","title","author","pubinfo"
