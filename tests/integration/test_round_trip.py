@@ -270,6 +270,21 @@ class RoundTripTool(tool.Tool):
                 "people": people,
             }
 
+        if mode == "citation":
+            wanted = json.loads(os.environ["GLAPI_ROUND_TRIP_PAYLOAD"])
+            citation = database.get_citation_from_gramps_id(wanted["citation"])
+            person = database.get_person_from_gramps_id(wanted["person"])
+            source = database.get_source_from_handle(citation.get_reference_handle())
+            return {
+                "ok": True,
+                "count": database.get_number_of_citations(),
+                "page": citation.get_page(),
+                "source": source.get_title(),
+                "date": str(citation.get_date_object()),
+                "confidence": citation.get_confidence_level(),
+                "held": citation.get_handle() in person.get_citation_list(),
+            }
+
         blessed, message = writer.blessing(tree_dir)
         if not blessed:
             return {"ok": False, "error": message}
@@ -427,6 +442,54 @@ def test_a_proposed_document_becomes_records_on_a_person(tmp_path: Path) -> None
         f"the note was not filed under the type the document asked for: {seen['notes']}"
     )
     assert [citation["page"] for citation in seen["citations"]] == ["folio 12"], seen["citations"]
+
+
+def test_an_EXISTING_citation_is_cited_again_and_never_copied(tmp_path: Path) -> None:
+    """⛔ Slice A's A1, in a real Gramps: the citation count is unchanged, and
+    page, source, date and confidence are equal before and after.
+
+    ⚠️ **The writer is driven directly with a parsed graph**, not through
+    ``propose_document``: a graph naming a ``gramps_id`` is checked against the
+    OPEN tree over the loopback host, and there is no host here (see
+    ``DOCUMENT``'s note). What this proves is the write; the resolution and the
+    refusals are unit-tested against fakes.
+    """
+    from gramps_live_api.host import document
+
+    runtime = runtime_or_skip()
+    tree, environ = a_throwaway_tree(tmp_path, runtime)
+
+    first = in_gramps(runtime, environ, tree, "write", document.parse(DOCUMENT).as_dict())
+    assert first["ok"], first.get("error")
+    citation_id = first["written"]["created"]["citations"][0]
+    first_person = first["written"]["created"]["people"][0]
+    before = in_gramps(
+        runtime, environ, tree, "citation", dict(citation=citation_id, person=first_person)
+    )
+
+    again = document.parse(
+        dict(
+            people=[dict(id="p2", given="Wrenna", surname=SURNAME, gender="female")],
+            citations=[dict(id="c1", gramps_id=citation_id, page="folio 99", attach_to=["p2"])],
+        )
+    ).as_dict()
+    second = in_gramps(runtime, environ, tree, "write", again)
+    assert second["ok"], second.get("error")
+    assert second["written"]["created"]["citations"] == [], second["written"]
+    assert second["written"]["attached"]["citations"] == [citation_id], second["written"]
+    second_person = second["written"]["created"]["people"][0]
+
+    after = in_gramps(
+        runtime, environ, tree, "citation", dict(citation=citation_id, person=second_person)
+    )
+
+    assert after["held"], f"the new person does not hold the existing citation: {after}"
+    assert after["count"] == before["count"], f"a citation was copied: {before} -> {after}"
+    for field in ("page", "source", "date", "confidence"):
+        assert after[field] == before[field], (
+            f"the attached citation's {field} changed: {before[field]!r} -> {after[field]!r}"
+        )
+    assert after["page"] == "folio 12", after
 
 
 def test_a_document_proposal_cannot_be_claimed_twice(tmp_path: Path) -> None:
