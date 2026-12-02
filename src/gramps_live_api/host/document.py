@@ -142,6 +142,7 @@ ATTACHABLE = {
     "source": "source",
     "families": "family",
     "events": "event",
+    "citations": "citation",
 }
 """⭐ **The ONE declaration of which node kinds may carry a ``gramps_id``**, mapping
 the graph's group name to the singular this project uses in messages.
@@ -164,8 +165,22 @@ widening:** a citation belonging on an event that already exists could not be
 attached to it, so the only way to record the source was to create a **second copy
 of the event** -- the exact duplication this whole feature set exists to prevent.
 
-Citations and notes remain always-created -- a document asserting a fact is
-asserting a NEW claim about it, even about people who already exist.
+⭐ **Citations joined this list, and the rule that kept them out was true only
+the FIRST time.** *A document asserting a fact is asserting a NEW claim* holds
+when a document is entered. On every later link the citation already IS the
+claim, and a second one is a copy: entering one household from one certificate
+left seven duplicate citation pairs, one per spouse write, because a citation
+already in the tree could not be cited again. What survives of the old rule,
+each part with its own reason:
+
+* **An attached citation is never edited.** Its page, source, date and
+  confidence are the claim; attaching adds references TO it. ``page`` is
+  dropped and shown as dropped, and ``source`` is REFUSED, because it would
+  point the claim at another document.
+* **A new reading of a document is still a new citation** -- leave
+  ``gramps_id`` out and one is created, exactly as before.
+* **Notes remain always-created.** A note is the text itself, and nothing has
+  produced a duplicate-note problem to justify attaching one.
 
 ⭐ **Families joined this list, and that is OQ-3 closed.** A family is not a claim
 the way a citation is -- it is a record of a couple, and a tree holds one per
@@ -194,7 +209,15 @@ IGNORED_WHEN_ATTACHING = (
     "date",
     "place",
     "description",
+    # ⛔ An attached CITATION's page is the claim it already makes. Applying the
+    # payload's would be editing it; dropped and shown as dropped instead.
+    "page",
 )
+# ⛔ ``source`` is deliberately NOT here either: on an attached citation it is
+# REFUSED in ``parse``, because it would point an existing claim at another
+# document -- the same treatment as ``role`` on an attached event, and for the
+# same reason there is no state in which it needs reporting as dropped.
+#
 # ⚠️ ``role`` is deliberately NOT here, and the reasoning had to be corrected
 # once. It is REFUSED on an attached event rather than dropped -- explicitly, in
 # ``parse`` -- so there is no state in which it needs reporting as dropped.
@@ -214,6 +237,15 @@ holds -- overwriting a recorded birth year with a model's reading of a smudged
 page is exactly the failure this rule exists to prevent.
 
 **A diff is a different problem and needs its own ruling.** This is addition."""
+
+
+CITATION_TARGET_KINDS = ("person", "place", "event", "family")
+"""⛔ The kinds a citation's ``attach_to`` may name: the ones that can HOLD a citation.
+
+⚠️ **Not every kind in the graph.** In Gramps 6.0.8 ``Citation`` and ``Source``
+inherit ``IndirectCitationBase``, which has no ``add_citation``, so an edge onto
+either is shown in the dialog and silently never written. ``parse`` refuses it.
+A note's ``attach_to`` is a different question and is not constrained by this."""
 
 
 @dataclass(frozen=True)
@@ -558,6 +590,7 @@ LOOKUP_TOOLS = {
         "list_family_events for a couple's -- a marriage is owned by the family, "
         "not by either spouse"
     ),
+    "citation": "find_citation",
 }
 """Which tool finds a record of each kind. ⛔ **One entry per ``ATTACHABLE`` kind.**
 
@@ -621,10 +654,11 @@ def _writes_anything(
 
     A committed change is either:
 
-    * a **created** node -- any node in any group with no ``gramps_id``. Citations
-      and notes never carry one, so any citation or note is a creation; or
-    * an **attachment edge** that lands on something -- a citation's or note's
-      ``attach_to``, or children joining a family.
+    * a **created** node -- any node in any group with no ``gramps_id``. Notes
+      never carry one, so any note is a creation; or
+    * an **attachment edge** that lands on something -- a citation's
+      ``attach_to``, or children joining a family. (A note's ``attach_to`` is
+      already covered: the note itself is created.)
 
     ⚠️ ``events[].people`` and ``events[].family`` are deliberately NOT listed.
     They exist only on a *created* event -- ``parse`` refuses them on an attached
@@ -643,18 +677,19 @@ def _writes_anything(
                 return True
     if source is not None and not source.get("gramps_id"):
         return True
-    # ⛔ ``children`` only. ``attach_to`` was here and was DEAD CODE: only
-    # citations and notes take it, neither may carry a ``gramps_id``, so any node
-    # with an ``attach_to`` was already counted as created above. A negative
-    # control stayed SILENT on it, which is how it was found rather than reasoned
-    # about -- and an unreachable branch inside a safety rule is exactly the thing
-    # this project keeps paying for.
+    # ⛔ ``attach_to`` is BACK, and its premise is the reverse of the one that
+    # removed it. It was dead code while no node carrying ``attach_to`` could
+    # carry a ``gramps_id`` -- any such node was already counted as created above.
+    # **Citations are now attachable**, so an existing citation attached to an
+    # existing person is a committed change with nothing created anywhere in the
+    # graph -- the motivating shape -- and without this it was refused as
+    # *"would not change the tree"*.
     #
-    # ⭐ ``children`` IS reachable: an existing family gaining existing people is
-    # a committed change with nothing created anywhere in the graph.
+    # ⭐ ``children`` IS reachable for the same kind of reason: an existing family
+    # gaining existing people is a committed change with nothing created.
     for _group, items in groups:
         for item in items:
-            if item.get("children"):
+            if item.get("children") or item.get("attach_to"):
                 return True
     return False
 
@@ -948,15 +983,42 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
                 "leave the role out."
             )
     for citation in citations:
+        # ⛔ **An ATTACHED citation may not name a ``source``.** Its source is
+        # part of the claim it already makes; sending one would point that claim
+        # at another document. Refused rather than dropped, for the reason
+        # ``role`` on an attached event is: a dropped field leaves the caller
+        # believing it can express the thing.
+        if citation.get("gramps_id") and citation.get("source") is not None:
+            raise GraphInvalid(
+                f"citation {citation.get('id')!r} names an existing citation by "
+                "gramps_id and also names a 'source'. A citation already in the tree "
+                "keeps the source it cites -- drop 'source', or leave gramps_id out "
+                "to create a new citation of that source."
+            )
         check(
             f"citation {citation.get('id')!r}'s source",
             citation.get("source"),
             must_be="source",
         )
         for target in citation.get("attach_to") or []:
-            # ⚠️ Unconstrained on purpose: a citation may support a person, an
-            # event, a place or a family, and the writer handles each.
             check(f"citation {citation.get('id')!r}", target)
+            # ⛔ **Only a person, place, event or family can HOLD a citation.**
+            #
+            # ⚠️ This was "unconstrained on purpose", and the purpose was wrong for
+            # two kinds. In Gramps 6.0.8 ``Citation`` and ``Source`` inherit
+            # ``IndirectCitationBase``, which has no ``add_citation``: the writer's
+            # ``_attach`` raises inside its ``try/except: traceback.print_exc()``,
+            # so an edge the preview showed is never written. Refused here so the
+            # dialog cannot promise it.
+            target_kind = kind_of.get(target)
+            if target_kind not in CITATION_TARGET_KINDS:
+                raise GraphInvalid(
+                    f"citation {citation.get('id')!r} attaches to {target!r}, which "
+                    f"is a {target_kind}. A citation can be attached only to a "
+                    + ", ".join(CITATION_TARGET_KINDS)
+                    + f" -- Gramps gives a {target_kind} nowhere to hold one, so the "
+                    "approval dialog would show an attachment that is never written."
+                )
     for family in families:
         for parent in family.get("parents") or []:
             check(f"family {family.get('id')!r}'s parent", parent, must_be="person")
@@ -1030,7 +1092,13 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
     # ⭐ The general shape it came from: the committed-change rule asked whether a
     # node was of a creatable KIND, not whether it could actually be created.
     # A citation never carries a ``gramps_id``, so it counted unconditionally.
+    #
+    # ⭐ **Skipped for an ATTACHED citation**, which already has its source in the
+    # tree and may not name one (refused above). The writer never reaches the
+    # source fallback for it.
     for one_citation in citations:
+        if one_citation.get("gramps_id"):
+            continue
         if not one_citation.get("source") and source is None:
             named = one_citation.get("id")
             raise GraphInvalid(
