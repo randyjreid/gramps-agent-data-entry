@@ -321,6 +321,9 @@ _BY_GRAMPS_ID = {
     # why they were excluded -- but a Gramps ID is visible and ``list_events``
     # returns one, so the exclusion was enforcing a premise that had expired.
     "event": "get_event_from_gramps_id",
+    # ⛔ Citations are attachable: a citation already in the tree is cited again
+    # by adding its handle to more records, never by writing a second copy.
+    "citation": "get_citation_from_gramps_id",
 }
 
 
@@ -393,7 +396,7 @@ def write(dbstate, graph):
     created = {
         k: [] for k in ("people", "events", "places", "families", "citations", "notes", "sources")
     }
-    attached = {k: [] for k in ("people", "places", "sources", "families", "events")}
+    attached = {k: [] for k in ("people", "places", "sources", "families", "events", "citations")}
     # ⛔ Family event attachments are DEFERRED. The events loop runs before
     # families exist, so the handle to attach to is not minted yet -- the same
     # reason everything pointable is created before any pointer is written.
@@ -654,6 +657,18 @@ def write(dbstate, graph):
 
         # --- citations, attached to whatever they support --------------------
         for spec in graph.get("citations") or []:
+            existing = _existing(database, "citation", spec)
+            if existing is not None:
+                # ⛔ **Attached to, never altered.** No ``add_citation`` on the
+                # database, no ``set_page`` and no ``commit_citation``: the page,
+                # source, date and confidence ARE the claim, and attaching adds
+                # references to it. Only the targets are committed, by ``_attach``.
+                handles[spec["id"]] = existing
+                kinds[spec["id"]] = "citation"
+                attached["citations"].append(str(spec.get("gramps_id")))
+                for target, kind in _attachment_targets(handles, kinds, spec.get("attach_to")):
+                    _attach(database, trans, target, kind, "citation", existing)
+                continue
             target_source = handles.get(spec.get("source")) or source_handle
             if not target_source:
                 continue
@@ -761,7 +776,16 @@ def _attach(database, trans, target, kind, what, handle):
     try:
         obj = getattr(database, getter)(target)
         if what == "citation":
-            obj.add_citation(handle)
+            # ⛔ **Commit only when Gramps did not say "already here".** Gramps
+            # 6.0.8 ``CitationBase.add_citation`` returns False when the handle
+            # is already present; committing anyway moved the target's change
+            # time for nothing. ``is not False`` rather than truthiness, so a
+            # Gramps whose ``add_citation`` returns None still commits.
+            #
+            # ⭐ The second line of defence behind ``Resolution.already_cited``,
+            # because the tree can change between resolution and this write.
+            if obj.add_citation(handle) is False:
+                return
         else:
             obj.add_note(handle)
         getattr(database, committer)(obj, trans)

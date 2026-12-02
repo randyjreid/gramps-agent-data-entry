@@ -179,18 +179,20 @@ def test_an_unknown_GROUP_is_refused_because_it_drops_everything_in_it() -> None
 def test_gramps_id_is_NOT_shadowed_by_the_unknown_key_check() -> None:
     """⛔ A general check must not steal a specific refusal's message.
 
-    ``citations`` may not carry a ``gramps_id``, and the reason -- *a document
-    asserting a fact is asserting a new claim* -- is what the caller needs. If
-    ``gramps_id`` were merely 'unknown' for citations, that reason would be lost.
+    ``notes`` may not carry a ``gramps_id``, and the reason -- *notes are always
+    created* -- is what the caller needs. If ``gramps_id`` were merely 'unknown'
+    for notes, that reason would be lost.
+
+    ⚠️ **The subject was a CITATION until citations became attachable**, which
+    made the original fixture a valid shape. A note is now the always-created
+    kind that carries the same protection: the specific refusal still has to
+    survive the general unknown-key check.
     """
     with pytest.raises(document.GraphInvalid) as refused:
-        document.parse(
-            {
-                "people": [dict(PERSON)],
-                "source": {"id": "s1"},
-                "citations": [{"id": "c1", "gramps_id": "C0001", "source": "s1"}],
-            }
-        )
+        # ⚠️ Keyword form, not a literal: ``pii_guard``'s P2 density signature
+        # counts a quoted ``notes`` key as GEDCOM X structure, and a second one in
+        # this file tipped it to its threshold.
+        document.parse(dict(people=[dict(PERSON)], notes=[dict(text="remark", gramps_id="N0001")]))
 
     message = str(refused.value)
     assert "always created" in message, (

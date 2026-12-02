@@ -707,6 +707,9 @@ def resolve_nodes(graph: dict[str, typing.Any]) -> document.Resolution:
         )
     database = _DBSTATE.db
     found: list[document.Resolved] = []
+    # ⭐ The GATED objects, by local id, kept for the already-cited check below.
+    # Nothing ungated is stored: every entry came out of ``_by_gramps_id``.
+    gated: dict[str, typing.Any] = {}
     # ⭐ Computed once from the graph, not per node: it is a property of the
     # proposal, and asking it inside the loop would walk the events N times.
     touched = document.types_the_proposal_touches(parsed)
@@ -717,6 +720,8 @@ def resolve_nodes(graph: dict[str, typing.Any]) -> document.Resolution:
         # leaks, on the WRITE path rather than a read.
         existed, obj = _by_gramps_id(database, request.kind, request.gramps_id)
         private = existed and obj is None
+        if obj is not None:
+            gated[request.local_id] = obj
         found.append(
             document.Resolved(
                 local_id=request.local_id,
@@ -729,7 +734,55 @@ def resolve_nodes(graph: dict[str, typing.Any]) -> document.Resolution:
                 prior_events=_prior_events_of(database, request, obj, touched),
             )
         )
-    return document.Resolution(nodes=tuple(found))
+    return document.Resolution(
+        nodes=tuple(found), already_cited=_already_cited(parsed, found, gated)
+    )
+
+
+def _already_cited(
+    parsed: document.Graph,
+    found: list[document.Resolved],
+    gated: dict[str, typing.Any],
+) -> tuple[tuple[str, str], ...]:
+    """Every ``(citation, target)`` edge whose target ALREADY holds that citation.
+
+    ⛔ **Gramps' ``add_citation`` makes no attachment when the handle is already
+    present**, so the dialog would show an edge the write does not make.
+    ``Resolution.refusal`` refuses on this; the writer's ``is not False`` commit
+    guard is the second line behind it, because the tree can change in between.
+
+    ⭐ **One membership test per edge, and only between two FOUND attached
+    records.** A target the graph creates cannot already hold anything, so it is
+    skipped. Both objects came out of ``_by_gramps_id``, so no ungated object is
+    read here -- and only the target's own handle list is consulted, never a
+    citation behind it.
+    """
+    by_local = {node.local_id: node for node in found if node.found}
+    pairs: list[tuple[str, str]] = []
+    for citation in parsed.citations:
+        local = str(citation.get("id"))
+        node = by_local.get(local)
+        if node is None or node.kind != "citation" or local not in gated:
+            continue
+        handle = gated[local].get_handle()
+        # ⚠️ One pair per target even when ``attach_to`` names it twice: the
+        # writer collapses that to one edge, so the refusal names it once.
+        seen: set[str] = set()
+        for target in citation.get("attach_to") or []:
+            held = by_local.get(target)
+            if held is None or target not in gated or target in seen:
+                continue
+            seen.add(target)
+            try:
+                if handle in gated[target].get_citation_list():
+                    pairs.append((node.gramps_id, held.gramps_id))
+            except Exception:
+                # ⚠️ A record whose citation list cannot be read is NOT reported
+                # as already holding it. The writer's commit guard still stops a
+                # no-op commit; the cost of guessing "already cited" is a refusal
+                # the owner cannot act on.
+                continue
+    return tuple(pairs)
 
 
 def _prior_events_of(
@@ -966,6 +1019,29 @@ def _display_of(database: typing.Any, kind: str, obj: typing.Any) -> str:
             # ⛔ Handed to the renderer, not appended after it -- see
             # ``_event_display``, which owns the grammar for both call sites.
             return _event_display(obj, place)
+        if kind == "citation":
+            # ⛔ **The claim as the TREE holds it** -- source title, page, date --
+            # never the graph's page, which is dropped for an attached citation.
+            # The owner reads which certificate this is and cancels if it is the
+            # wrong one; that is the same identity check every other branch gives.
+            #
+            # ⚠️ **The SOURCE is gated separately.** The citation can be public
+            # while the source it cites is private, and its title is then shown as
+            # withheld rather than read.
+            source_title = "(no source)"
+            source_handle = obj.get_reference_handle()
+            if source_handle:
+                source = _public(database.get_source_from_handle(source_handle))
+                source_title = (
+                    str(source.get_title() or "(untitled)") if source is not None else WITHHELD
+                )
+            parts = [source_title]
+            if obj.get_page():
+                parts.append(f"p.{obj.get_page()}")
+            date = obj.get_date_object()
+            if date is not None and not date.is_empty():
+                parts.append(str(date))
+            return "  ".join(parts)
     except Exception:
         # A display string is not worth failing a lookup over. The id resolved;
         # that is the load-bearing fact.

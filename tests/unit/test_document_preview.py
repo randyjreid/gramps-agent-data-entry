@@ -1054,23 +1054,34 @@ def test_the_backstop_fires_for_an_undrawn_CITATION_edge() -> None:
     citation naming twelve targets and rendered under one satisfied it while
     eleven attachments went unmentioned. Keyed on ``(index, target)`` instead.
 
-    ⭐ A citation has no render site, and the writer's commit table accepts one as
-    an attachment target -- so a citation attached to a citation is the edge the
-    backstop must catch.
+    ⭐ The edge the backstop must catch is one no section walks. ``p2`` names a
+    record by ``gramps_id`` and the ``Resolution`` says it was not found, so it is
+    neither ATTACHING TO EXISTING nor CREATING NEW, and the citation's edge onto
+    it is drawn nowhere -- while its edge onto ``p1`` is drawn under ``p1``.
+
+    ⚠️ **The fixture was a citation attached to a citation**, on the claim that
+    the writer's commit table accepts a citation as a target. The table does, but
+    Gramps does not: ``Citation`` has no ``add_citation``, so that edge was never
+    written, and ``parse`` now refuses it. The fixture changed; the property did
+    not.
     """
     graph = graph_of(
         source=REGISTER,
-        people=[node("p1", given="Anon", surname="Invented")],
-        citations=[
-            node("c1", source="s1", attach_to=["p1"]),
-            node("c2", source="s1", page="9", attach_to=["p1", "c1"]),
+        people=[
+            node("p1", given="Anon", surname="Invented"),
+            node("p2", gramps_id="I0002", given="Beta", surname="Invented"),
         ],
+        citations=[node("c2", source="s1", page="9", attach_to=["p1", "p2"])],
+    )
+    resolution = document.Resolution(
+        nodes=(document.Resolved("p2", "I0002", "person", found=False),)
     )
 
-    rendered = document.preview(graph)
+    rendered = document.preview(graph, resolution)
+    unwrapped = " ".join(rendered.split())
 
     assert "ALSO WRITTEN" in rendered, rendered
-    assert "the citation of Invented Register" in rendered, rendered
+    assert "Citation -> Invented Register p.9 on: Beta Invented" in unwrapped, rendered
 
 
 def test_an_undrawn_edge_names_its_target_rather_than_a_local_id() -> None:
@@ -1150,14 +1161,21 @@ def test_a_target_named_TWICE_is_reported_once() -> None:
     """
     graph = graph_of(
         source=REGISTER,
-        people=[node("p1", given="Anon", surname="Invented")],
-        citations=[
-            node("c1", source="s1", attach_to=["p1"]),
-            node("c2", source="s1", page="9", attach_to=["c1", "c1"]),
+        people=[
+            node("p1", given="Anon", surname="Invented"),
+            node("p2", gramps_id="I0002", given="Beta", surname="Invented"),
         ],
+        citations=[node("c2", source="s1", page="9", attach_to=["p2", "p2"])],
+    )
+    # ⭐ ``p2`` is named by gramps_id and not found, so no section walks it and its
+    # edge reaches ALSO WRITTEN. (The fixture was a citation attached to a
+    # citation, which ``parse`` now refuses: Gramps gives a citation nowhere to
+    # hold one.)
+    resolution = document.Resolution(
+        nodes=(document.Resolved("p2", "I0002", "person", found=False),)
     )
 
-    rendered = document.preview(graph)
+    rendered = document.preview(graph, resolution)
 
     # ⛔ UNWRAPPED before counting.
     #
@@ -1168,7 +1186,7 @@ def test_a_target_named_TWICE_is_reported_once() -> None:
     # same hazard the sibling commit on this branch fixes in the renderer itself.
     unwrapped = " ".join(rendered.split())
 
-    assert unwrapped.count("the citation of Invented Register") == 1, rendered
+    assert unwrapped.count("Beta Invented") == 1, rendered
 
 
 def test_a_citation_with_no_source_names_the_graphs_source_not_None() -> None:
