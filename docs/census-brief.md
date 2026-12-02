@@ -86,9 +86,12 @@ Call **`find_source`** for this document's source, and if it exists,
 are about to enter, this document is probably already in the tree — **say so; do
 not propose it again.**
 
-⛔ **Citations are always created new; nothing matches them.** They cannot carry a
-`gramps_id`, so there is no attaching to one. Re-transcribing the same page adds a
-**second** citation rather than warning you, and nothing downstream will notice.
+⛔ **A citation already in the tree is cited again, never copied.** Give it its
+`gramps_id` and name the new records in `attach_to`; its page, source and date
+are left as they are, and sending `source` on it is refused. Leaving the
+`gramps_id` out creates a **second** citation of the same page, and nothing
+downstream will notice. A record that already holds the citation refuses the
+whole proposal; `list_citations` shows what a record already cites.
 
 ## ⛔ When you attach to an existing event, say what could not be written
 

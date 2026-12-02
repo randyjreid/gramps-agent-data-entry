@@ -106,11 +106,15 @@ list_events. A COUPLE's events (MARRIAGE, divorce) sit on the FAMILY, on neither
 spouse -> find_families then list_family_events. list_events never returns
 one. ***
 
-A CITATION IS ALWAYS CREATED, NEVER ATTACHED TO. Citations cannot carry a
-gramps_id, and every citation you send is written as a new one. So before
-proposing a document whose source already exists, call find_citation with the
-source and the page: if that page is already cited on that source, the document
-has been entered before -- do not propose it again.
+A CITATION ALREADY IN THE TREE IS CITED AGAIN, NEVER COPIED. Before proposing a
+document whose source already exists, call find_citation with the source and the
+page. If that page is already cited on that source, the document is already in
+the tree: do not create a second citation of it. To make that citation support
+more records, give it its "gramps_id" and name the new records in "attach_to". Its
+page, source and date are left exactly as they are, and sending "source" on it
+is REFUSED. A record that already holds the citation refuses the whole proposal;
+list_citations shows what a record already cites. Leave "gramps_id" out only
+for a new reading of a document, which is a new citation.
 
 AN EMPTY RESULT IS NOT PROOF OF ABSENCE. A search that returns nothing may mean
 the spelling differs, or the record is marked private and deliberately out of
@@ -342,9 +346,10 @@ preview. Then approve_document.
 
 *** LOOK IT UP BEFORE YOU CREATE. An id you did not look up is a duplicate you
 will make. person -> find_people. place -> find_place. source -> find_source.
-family -> find_families. A person's OWN events (birth, death, census) -> list_events. A
-COUPLE's events (MARRIAGE, divorce) sit on the FAMILY, on neither spouse ->
-find_families then list_family_events. list_events never returns one. ***
+citation -> find_citation. family -> find_families. A person's OWN events (birth,
+death, census) -> list_events. A COUPLE's events (MARRIAGE, divorce) sit on the
+FAMILY, on neither spouse -> find_families then list_family_events. list_events
+never returns one. ***
 
 *** A MARRIAGE GOES ON THE FAMILY: give the event "family". An event with only
 "people" lands on them -- wrong for a marriage. A family with gramps_id
@@ -355,14 +360,12 @@ group, is REFUSED by name. "events" belongs on an event, not a person: write
 events[].people, never people[].events. A note has no "id". ***
 
 *** ONE LOCAL ID PER RECORD. Two local ids carrying one "gramps_id" are REFUSED.
-A document naming one person twice -- head of household, then a relationship
-column -- is ONE person, one local id. Listing one local id twice in a list is
-fine. ***
+Listing one local id twice in a list is fine. ***
 
 A node with "gramps_id" is ATTACHED TO, never modified; its other fields are
-dropped and shown as dropped -- except a family's "children", which JOIN it. On
-an attached EVENT, sending "people", "family" or
-"role" is REFUSED. A gramps_id NOT IN THE TREE refuses the batch;
+dropped and shown as dropped -- except a family's "children" and a citation's
+"attach_to", which JOIN it. REFUSED when attached: EVENT "people", "family", "role";
+CITATION "source"; PLACE "parent". A gramps_id NOT IN THE TREE refuses the batch;
 omitting it is how you create a new record.
 
 "source" is one object; other groups are lists. "id" is yours to invent.
@@ -372,7 +375,7 @@ omitting it is how you create a new record.
  events: "id","gramps_id?","type","date","role","place"(1 id),"people"(ids),
          "family"(1 id),"description"(free text: occupation, relation to head)
  source: "id","gramps_id?","title","author","pubinfo"
- citations: "id","source"(1 id),"page","attach_to"(ids)
+ citations: "id","gramps_id?","source"(1 id),"page","attach_to"(ids)
  families: "id","gramps_id?","parents"(ids),"children"(ids)
  notes: "text","type","attach_to"(ids)
 """
@@ -422,7 +425,7 @@ class Tools:
         # was reported missing, while /find/events answers the same empty result
         # for "no such person" and for "a person with no events", so a
         # nonexistent person passed. **A search is not an existence check.**
-        missing = self._resolve_ids(parsed)
+        missing, already_cited = self._resolve_ids(parsed)
         if missing:
             # ⛔ The advice comes from ``document.how_to_resolve_them()`` rather
             # than being spelled again here. Two copies of one sentence is how
@@ -434,6 +437,14 @@ class Tools:
                 + ". "
                 + document.how_to_resolve_them()
             )
+        # ⛔ **Refused HERE, before anything is stored or previewed**, not only at
+        # approval. Without it the proposal was stored and its caller preview
+        # claimed an attachment Gramps will not make; the refusal reached the
+        # owner at the dialog. The message is ``document``'s one copy, so this and
+        # ``Resolution.refusal`` cannot word it differently. The approval-time
+        # refusal stays: the tree can change in between.
+        if already_cited:
+            raise ToolRefusal(document.already_cited_message(already_cited))
 
         settings = config.load(self._environ)
         if settings.copy_path is None:
@@ -575,13 +586,24 @@ class Tools:
         except OSError as failure:
             raise ToolRefusal(f"the Gramps host is not answering: {failure}") from None
 
-    def _resolve_ids(self, parsed: document.Graph) -> list[str]:
-        """The Gramps IDs in ``parsed`` that the OPEN tree does not hold."""
+    def _resolve_ids(self, parsed: document.Graph) -> tuple[list[str], list[tuple[str, str]]]:
+        """The Gramps IDs the OPEN tree does not hold, and the already-cited pairs.
+
+        ⭐ Both come from one ``/resolve`` answer, computed by ``resolve_nodes`` --
+        the function approval uses -- so proposal and approval decide alike.
+        """
         if not document.requested(parsed):
-            return []
+            return [], []
         answer = self._post("/resolve", parsed.as_dict())
         rows = answer.get("missing")
-        return [str(x) for x in rows] if isinstance(rows, list) else []
+        missing = [str(x) for x in rows] if isinstance(rows, list) else []
+        pairs: list[tuple[str, str]] = []
+        cited = answer.get("already_cited")
+        if isinstance(cited, list):
+            for row in cited:
+                if isinstance(row, dict):
+                    pairs.append((str(row.get("citation")), str(row.get("target"))))
+        return missing, pairs
 
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:
         """A POST to the host, answered as JSON."""

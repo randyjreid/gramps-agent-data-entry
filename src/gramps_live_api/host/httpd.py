@@ -435,6 +435,14 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                     for node in resolution.nodes
                 ],
                 "missing": [node.gramps_id for node in resolution.missing],
+                # ⛔ So ``propose_document`` can refuse an already-cited target at
+                # PROPOSAL time, from the same ``resolve_nodes`` approval uses --
+                # rather than storing a proposal whose preview claims an
+                # attachment Gramps will not make.
+                "already_cited": [
+                    {"citation": citation, "target": target}
+                    for citation, target in resolution.already_cited
+                ],
             },
         )
 

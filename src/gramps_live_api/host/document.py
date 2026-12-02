@@ -142,6 +142,7 @@ ATTACHABLE = {
     "source": "source",
     "families": "family",
     "events": "event",
+    "citations": "citation",
 }
 """⭐ **The ONE declaration of which node kinds may carry a ``gramps_id``**, mapping
 the graph's group name to the singular this project uses in messages.
@@ -164,8 +165,22 @@ widening:** a citation belonging on an event that already exists could not be
 attached to it, so the only way to record the source was to create a **second copy
 of the event** -- the exact duplication this whole feature set exists to prevent.
 
-Citations and notes remain always-created -- a document asserting a fact is
-asserting a NEW claim about it, even about people who already exist.
+⭐ **Citations joined this list, and the rule that kept them out was true only
+the FIRST time.** *A document asserting a fact is asserting a NEW claim* holds
+when a document is entered. On every later link the citation already IS the
+claim, and a second one is a copy: entering one household from one certificate
+left seven duplicate citation pairs, one per spouse write, because a citation
+already in the tree could not be cited again. What survives of the old rule,
+each part with its own reason:
+
+* **An attached citation is never edited.** Its page, source, date and
+  confidence are the claim; attaching adds references TO it. ``page`` is
+  dropped and shown as dropped, and ``source`` is REFUSED, because it would
+  point the claim at another document.
+* **A new reading of a document is still a new citation** -- leave
+  ``gramps_id`` out and one is created, exactly as before.
+* **Notes remain always-created.** A note is the text itself, and nothing has
+  produced a duplicate-note problem to justify attaching one.
 
 ⭐ **Families joined this list, and that is OQ-3 closed.** A family is not a claim
 the way a citation is -- it is a record of a couple, and a tree holds one per
@@ -194,7 +209,15 @@ IGNORED_WHEN_ATTACHING = (
     "date",
     "place",
     "description",
+    # ⛔ An attached CITATION's page is the claim it already makes. Applying the
+    # payload's would be editing it; dropped and shown as dropped instead.
+    "page",
 )
+# ⛔ ``source`` is deliberately NOT here either: on an attached citation it is
+# REFUSED in ``parse``, because it would point an existing claim at another
+# document -- the same treatment as ``role`` on an attached event, and for the
+# same reason there is no state in which it needs reporting as dropped.
+#
 # ⚠️ ``role`` is deliberately NOT here, and the reasoning had to be corrected
 # once. It is REFUSED on an attached event rather than dropped -- explicitly, in
 # ``parse`` -- so there is no state in which it needs reporting as dropped.
@@ -214,6 +237,15 @@ holds -- overwriting a recorded birth year with a model's reading of a smudged
 page is exactly the failure this rule exists to prevent.
 
 **A diff is a different problem and needs its own ruling.** This is addition."""
+
+
+CITATION_TARGET_KINDS = ("person", "place", "event", "family")
+"""⛔ The kinds a citation's ``attach_to`` may name: the ones that can HOLD a citation.
+
+⚠️ **Not every kind in the graph.** In Gramps 6.0.8 ``Citation`` and ``Source``
+inherit ``IndirectCitationBase``, which has no ``add_citation``, so an edge onto
+either is shown in the dialog and silently never written. ``parse`` refuses it.
+A note's ``attach_to`` is a different question and is not constrained by this."""
 
 
 @dataclass(frozen=True)
@@ -314,6 +346,20 @@ class Resolution:
     answer where the verdict could not be obtained: the dialog then renders
     exactly as it did before this field existed."""
 
+    already_cited: tuple[tuple[str, str], ...] = ()
+    """``(citation Gramps ID, target Gramps ID)`` for every attached citation whose
+    ``attach_to`` names an existing record that ALREADY holds it.
+
+    ⛔ **Refused, never rendered.** Gramps' ``add_citation`` makes no attachment
+    when the handle is already present, so a preview listing that edge would
+    promise an attachment the write does not make. ``refusal()`` refuses the whole
+    proposal instead -- the family-children precedent read the other way: a
+    refusal needs no branch at the three citation render sites.
+
+    ⚠️ **The cost taken:** one already-cited target refuses the whole graph, which
+    must be resubmitted without it. An agent that followed the description's
+    ``list_citations`` advice never meets this."""
+
     @property
     def missing(self) -> tuple[Resolved, ...]:
         """Everything that did not resolve, ⛔ **private records included.**
@@ -367,10 +413,32 @@ class Resolution:
                 f"these Gramps IDs are not in the open tree: {named}. "
                 "Nothing was written and no dialog was shown. " + how_to_resolve_them()
             )
+        # ⛔ **After private and missing**, so neither is reported as something
+        # milder: a citation that does not resolve cannot be "already cited".
+        if self.already_cited:
+            return already_cited_message(self.already_cited)
         return None
 
     def by_local_id(self) -> dict[str, Resolved]:
         return {node.local_id: node for node in self.nodes}
+
+
+def already_cited_message(pairs: Sequence[tuple[str, str]]) -> str:
+    """⛔ The refusal for a citation attached to a record that already holds it. **ONE copy.**
+
+    ⭐ Used at PROPOSAL time (``propose_document``, from ``/resolve``'s answer) and
+    at APPROVAL time (``Resolution.refusal``), so the two cannot word it
+    differently. Each ``(citation, target)`` pair is named, because the caller has
+    to find that one target in one ``attach_to`` to fix it.
+    """
+    named = ", ".join(f"{citation} on {target}" for citation, target in pairs)
+    return (
+        f"these citations are already attached to these records: {named}. "
+        "Gramps does not attach a citation to a record twice, so the approval "
+        "dialog would show an attachment that is never made. Nothing was written. "
+        "Drop each of those targets from that citation's 'attach_to' and propose "
+        "again; list_citations shows what a record already cites."
+    )
 
 
 def requested(graph: Graph) -> tuple[Requested, ...]:
@@ -558,6 +626,7 @@ LOOKUP_TOOLS = {
         "list_family_events for a couple's -- a marriage is owned by the family, "
         "not by either spouse"
     ),
+    "citation": "find_citation",
 }
 """Which tool finds a record of each kind. ⛔ **One entry per ``ATTACHABLE`` kind.**
 
@@ -621,10 +690,11 @@ def _writes_anything(
 
     A committed change is either:
 
-    * a **created** node -- any node in any group with no ``gramps_id``. Citations
-      and notes never carry one, so any citation or note is a creation; or
-    * an **attachment edge** that lands on something -- a citation's or note's
-      ``attach_to``, or children joining a family.
+    * a **created** node -- any node in any group with no ``gramps_id``. Notes
+      never carry one, so any note is a creation; or
+    * an **attachment edge** that lands on something -- a citation's
+      ``attach_to``, or children joining a family. (A note's ``attach_to`` is
+      already covered: the note itself is created.)
 
     ⚠️ ``events[].people`` and ``events[].family`` are deliberately NOT listed.
     They exist only on a *created* event -- ``parse`` refuses them on an attached
@@ -643,18 +713,19 @@ def _writes_anything(
                 return True
     if source is not None and not source.get("gramps_id"):
         return True
-    # ⛔ ``children`` only. ``attach_to`` was here and was DEAD CODE: only
-    # citations and notes take it, neither may carry a ``gramps_id``, so any node
-    # with an ``attach_to`` was already counted as created above. A negative
-    # control stayed SILENT on it, which is how it was found rather than reasoned
-    # about -- and an unreachable branch inside a safety rule is exactly the thing
-    # this project keeps paying for.
+    # ⛔ ``attach_to`` is BACK, and its premise is the reverse of the one that
+    # removed it. It was dead code while no node carrying ``attach_to`` could
+    # carry a ``gramps_id`` -- any such node was already counted as created above.
+    # **Citations are now attachable**, so an existing citation attached to an
+    # existing person is a committed change with nothing created anywhere in the
+    # graph -- the motivating shape -- and without this it was refused as
+    # *"would not change the tree"*.
     #
-    # ⭐ ``children`` IS reachable: an existing family gaining existing people is
-    # a committed change with nothing created anywhere in the graph.
+    # ⭐ ``children`` IS reachable for the same kind of reason: an existing family
+    # gaining existing people is a committed change with nothing created.
     for _group, items in groups:
         for item in items:
-            if item.get("children"):
+            if item.get("children") or item.get("attach_to"):
                 return True
     return False
 
@@ -948,15 +1019,42 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
                 "leave the role out."
             )
     for citation in citations:
+        # ⛔ **An ATTACHED citation may not name a ``source``.** Its source is
+        # part of the claim it already makes; sending one would point that claim
+        # at another document. Refused rather than dropped, for the reason
+        # ``role`` on an attached event is: a dropped field leaves the caller
+        # believing it can express the thing.
+        if citation.get("gramps_id") and citation.get("source") is not None:
+            raise GraphInvalid(
+                f"citation {citation.get('id')!r} names an existing citation by "
+                "gramps_id and also names a 'source'. A citation already in the tree "
+                "keeps the source it cites -- drop 'source', or leave gramps_id out "
+                "to create a new citation of that source."
+            )
         check(
             f"citation {citation.get('id')!r}'s source",
             citation.get("source"),
             must_be="source",
         )
         for target in citation.get("attach_to") or []:
-            # ⚠️ Unconstrained on purpose: a citation may support a person, an
-            # event, a place or a family, and the writer handles each.
             check(f"citation {citation.get('id')!r}", target)
+            # ⛔ **Only a person, place, event or family can HOLD a citation.**
+            #
+            # ⚠️ This was "unconstrained on purpose", and the purpose was wrong for
+            # two kinds. In Gramps 6.0.8 ``Citation`` and ``Source`` inherit
+            # ``IndirectCitationBase``, which has no ``add_citation``: the writer's
+            # ``_attach`` raises inside its ``try/except: traceback.print_exc()``,
+            # so an edge the preview showed is never written. Refused here so the
+            # dialog cannot promise it.
+            target_kind = kind_of.get(target)
+            if target_kind not in CITATION_TARGET_KINDS:
+                raise GraphInvalid(
+                    f"citation {citation.get('id')!r} attaches to {target!r}, which "
+                    f"is a {target_kind}. A citation can be attached only to a "
+                    + ", ".join(CITATION_TARGET_KINDS)
+                    + f" -- Gramps gives a {target_kind} nowhere to hold one, so the "
+                    "approval dialog would show an attachment that is never written."
+                )
     for family in families:
         for parent in family.get("parents") or []:
             check(f"family {family.get('id')!r}'s parent", parent, must_be="person")
@@ -1030,7 +1128,13 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
     # ⭐ The general shape it came from: the committed-change rule asked whether a
     # node was of a creatable KIND, not whether it could actually be created.
     # A citation never carries a ``gramps_id``, so it counted unconditionally.
+    #
+    # ⭐ **Skipped for an ATTACHED citation**, which already has its source in the
+    # tree and may not name one (refused above). The writer never reaches the
+    # source fallback for it.
     for one_citation in citations:
+        if one_citation.get("gramps_id"):
+            continue
         if not one_citation.get("source") and source is None:
             named = one_citation.get("id")
             raise GraphInvalid(
@@ -1038,6 +1142,31 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
                 "top-level 'source' for it to fall back on, so nothing would be "
                 "written for it and the approval dialog would promise a citation "
                 "that never happens. Give it a 'source', or add the source node."
+            )
+
+    # ⛔ **An ATTACHED citation must reach something: an edge of its own, or a
+    # note.** Gated on ``writes`` exactly as the committed-change rule below is.
+    #
+    # ⚠️ ``_writes_anything`` judges the WHOLE graph, not each attached citation,
+    # so one unrelated created node let an edge-less attached citation through --
+    # listed as attached, with nothing written for it. A created citation with no
+    # edges is still written (it is a new record); an attached one is not.
+    #
+    # ⭐ **Skipped for a READ.** ``/resolve`` and ``resolve_nodes`` ask what ids
+    # point at, and an edge-less attached citation is a valid lookup there.
+    if writes:
+        noted = {target for one_note in notes for target in (one_note.get("attach_to") or [])}
+        for one_citation in citations:
+            if not one_citation.get("gramps_id") or one_citation.get("attach_to"):
+                continue
+            named = one_citation.get("id")
+            if named in noted:
+                continue
+            raise GraphInvalid(
+                f"citation {named!r} names an existing citation by gramps_id and "
+                "attaches it to nothing, and no note is attached to it, so nothing "
+                "would be written for it while the approval dialog listed it. Give "
+                "it an 'attach_to', or leave it out."
             )
 
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
@@ -1268,6 +1397,10 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     places_by_id = {p.get("id"): p for p in graph.places}
     events_by_id = {str(e.get("id")): e for e in graph.events if e.get("id")}
     families_by_id = {f.get("id"): f for f in graph.families}
+    # ⛔ An attached CITATION is looked up too, so ``dropped_fields`` can name its
+    # ``page`` under ATTACHING TO EXISTING. Without it the dropped page was
+    # dropped in silence.
+    citations_by_id = {c.get("id"): c for c in graph.citations}
     source_id = graph.source.get("id") if graph.source else None
 
     shown_events: set[int] = set()
@@ -1321,22 +1454,38 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
         for citation in graph.citations:
             if citation.get("id") != local_id:
                 continue
-            page = citation.get("page")
-            # ⛔ ``or source_id`` -- **the writer's own fallback, mirrored.**
-            #
-            # ⚠️ ``parse`` accepts a citation with no ``source`` when the graph
-            # supplies a top-level one, and the writer then uses that
-            # (``handles.get(spec.get("source")) or source_handle``). Without the
-            # fallback the preview named the source **"None"** -- and it did so at
-            # all three citation-rendering sites, the two older ones included, so
-            # an ordinary sourceless citation already rendered as
-            # ``+ Citation -> None`` before this branch existed.
-            return (
-                "the citation of "
-                + named_node(citation.get("source") or source_id)
-                + (f"  p.{page}" if page else "")
-            )
+            if citation.get("gramps_id"):
+                return "the citation " + citation_text(citation)
+            return "the citation of " + citation_text(citation)
         return str(local_id)
+
+    def citation_text(citation: dict[str, Any]) -> str:
+        """⛔ What a citation IS, as all three citation render sites show it. **ONE copy.**
+
+        ⭐ **An ATTACHED citation renders the tree's display, never the graph's
+        page.** Its page, source and date are the claim the tree already holds;
+        the graph's ``page`` is dropped (and shown as dropped under ATTACHING TO
+        EXISTING), so rendering it here would show the owner a claim the write
+        does not make. Unresolved -- no resolution, or not found -- it is named by
+        its Gramps ID alone; ``Resolution.refusal`` refuses that case before any
+        dialog opens.
+        """
+        gramps_id = citation.get("gramps_id")
+        if gramps_id:
+            node = resolved.get(str(citation.get("id")))
+            if node is not None and node.found:
+                return f"{node.gramps_id}  {node.display}"
+            return str(gramps_id)
+        page = citation.get("page")
+        # ⛔ ``or source_id`` -- **the writer's own fallback, mirrored.**
+        #
+        # ⚠️ ``parse`` accepts a citation with no ``source`` when the graph
+        # supplies a top-level one, and the writer then uses that
+        # (``handles.get(spec.get("source")) or source_handle``). Without the
+        # fallback the preview named the source **"None"** -- and it did so at
+        # all three citation-rendering sites, so an ordinary sourceless citation
+        # rendered as ``+ Citation -> None``.
+        return named_node(citation.get("source") or source_id) + (f"  p.{page}" if page else "")
 
     def attached_to(local_id: Any, indent: str) -> list[str]:
         """Every event, citation and note that names ``local_id``, in full."""
@@ -1384,15 +1533,7 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             if local_id not in (citation.get("attach_to") or []):
                 continue
             shown_citations.add((index, local_id))
-            page = citation.get("page")
-            out.extend(
-                _wrap(
-                    "+ Citation -> "
-                    + named_node(citation.get("source") or source_id)
-                    + (f"  p.{page}" if page else ""),
-                    indent,
-                )
-            )
+            out.extend(_wrap("+ Citation -> " + citation_text(citation), indent))
         for index, note in enumerate(graph.notes):
             if local_id not in (note.get("attach_to") or []):
                 continue
@@ -1413,9 +1554,17 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
         backstop must ask is *which of this node's edges went unmentioned* — not
         *was this node mentioned*.
 
-        ⚠️ An empty ``attach_to`` yields one pseudo-target, ``None``, so a citation
-        or note attached to nothing still reaches ``ALSO WRITTEN`` rather than
-        being silently satisfied by having no edges to miss.
+        ⚠️ An empty ``attach_to`` yields one pseudo-target, ``None``, so a
+        **created** citation or note attached to nothing still reaches ``ALSO
+        WRITTEN`` rather than being silently satisfied by having no edges to miss
+        -- it is written, so it must be shown.
+
+        ⛔ **Only for an entry with no ``gramps_id``.** An ATTACHED citation with
+        an empty ``attach_to`` writes nothing about itself: it appears under
+        ATTACHING TO EXISTING, and a note on it renders there. The pseudo-target
+        would add a false *"... on: nothing"* line. (``parse`` refuses such a
+        citation when no note targets it.) Notes never carry a ``gramps_id``, so
+        their behaviour is unchanged.
 
         ⛔ **De-duplicated, because the WRITER de-duplicates.** ``parse``
         deliberately accepts one local id listed twice in a single ``attach_to`` --
@@ -1428,7 +1577,10 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
         page's, and criterion A6 requires one graph to render one way.
         """
         seen: list[Any] = []
-        for target in list(entry.get("attach_to") or []) or [None]:
+        targets = list(entry.get("attach_to") or [])
+        if not targets and not entry.get("gramps_id"):
+            targets = [None]
+        for target in targets:
             if target not in seen:
                 seen.append(target)
         return [target for target in seen if (index, target) not in drawn]
@@ -1498,6 +1650,7 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
                 or places_by_id.get(node.local_id)
                 or families_by_id.get(node.local_id)
                 or events_by_id.get(node.local_id)
+                or citations_by_id.get(node.local_id)
                 or (graph.source if graph.source and source_id == node.local_id else {})
                 or {}
             )
@@ -1667,20 +1820,10 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
         missing = undrawn(index, citation, shown_citations)
         if not missing:
             continue
-        page = citation.get("page")
         where = ", ".join(
             named_node(target) if target is not None else "nothing" for target in missing
         )
-        leftovers.extend(
-            _wrap(
-                "Citation  -> "
-                + named_node(citation.get("source") or source_id)
-                + (f"  p.{page}" if page else "")
-                + "  on: "
-                + where,
-                "  ",
-            )
-        )
+        leftovers.extend(_wrap("Citation  -> " + citation_text(citation) + "  on: " + where, "  "))
     for index, note in enumerate(graph.notes):
         missing = undrawn(index, note, shown_notes)
         if not missing:
@@ -1875,17 +2018,30 @@ def caller_preview(graph: Graph) -> str:
     # approval dialog and the writer -- so a caller could abandon or "fix" a
     # proposal that was already right, and produce the duplicate by fixing it.
     attaching_events = [e for e in graph.events if e.get("gramps_id")]
+    # ⛔ Citations are attachable too, and split the way events and families are.
+    # Calling an attached citation "always created new" is a false statement to
+    # the caller about its own proposal, and the caller "fixing" it by dropping
+    # the gramps_id produces the duplicate.
+    attaching_citations = [c for c in graph.citations if c.get("gramps_id")]
     creating_people = [p for p in graph.people if not p.get("gramps_id")]
     creating_places = [p for p in graph.places if not p.get("gramps_id")]
     creating_source = graph.source if graph.source and not graph.source.get("gramps_id") else None
 
     out: list[str] = []
-    if attaching_people or attaching_places or attaching_source or attaching_events:
+    if (
+        attaching_people
+        or attaching_places
+        or attaching_source
+        or attaching_events
+        or attaching_citations
+    ):
         out.append("ATTACHING TO EXISTING RECORDS")
         for entry in attaching_people:
             out.append(f"  person  {entry['gramps_id']}")
         for entry in attaching_events:
             out.append(f"  event   {entry['gramps_id']}")
+        for entry in attaching_citations:
+            out.append(f"  citation {entry['gramps_id']}")
         for entry in attaching_places:
             out.append(f"  place   {entry['gramps_id']}")
         if attaching_source:
@@ -1925,12 +2081,12 @@ def caller_preview(graph: Graph) -> str:
             f"  {len(attaching_events)} events (attaching to an event already in the "
             "tree; its type, date and place are left exactly as they are)"
         )
-    for label, items in (
-        ("citations", graph.citations),
-        ("notes", graph.notes),
-    ):
-        if items:
-            out.append(f"  {len(items)} {label} (always created new)")
+    new_citations = [c for c in graph.citations if not c.get("gramps_id")]
+    if new_citations:
+        out.append(f"  {len(new_citations)} citations (created new)")
+    # ⭐ Notes alone keep the shared line: they are still always created.
+    if graph.notes:
+        out.append(f"  {len(graph.notes)} notes (always created new)")
     # ⛔ Families are NOT always created new any more, and saying so here was a
     # false statement to the caller about what its own proposal would do. One
     # carrying a gramps_id is added to instead.
