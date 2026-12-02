@@ -74,7 +74,7 @@ from typing import Any
 
 import pytest
 
-from gramps_live_api.core import _note_types, _specified_containers, _unrenderable
+from gramps_live_api.core import _note_types, _place_types, _specified_containers, _unrenderable
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
@@ -176,6 +176,21 @@ def _specified_containers_arguments() -> list[Any]:
     ]
 
 
+def _place_types_arguments() -> list[Any]:
+    """``derive_place_types.emit``'s arguments, from the committed vocabulary.
+
+    As for note types, the selection constants (``DATAMAP_LIST``,
+    ``EXCLUDED_FROM_ACCEPTED``) are read by ``emit`` off the generator itself and
+    written into the table, so the round trip binds them for real.
+    """
+    return [
+        list(_place_types.SOURCE_DIGESTS),
+        _place_types.GRAMPS_VERSION_TUPLE,
+        _place_types.GRAMPS_PACKAGING_VERSION,
+        list(_place_types.PLACE_TYPE_ROWS),
+    ]
+
+
 PAIRS: tuple[Pair, ...] = (
     Pair(
         generator="derive_unrenderable.py",
@@ -197,6 +212,16 @@ PAIRS: tuple[Pair, ...] = (
         arguments=_specified_containers_arguments,
         rows_argument=1,
         invented_row=("aninventedcontainer", "an-invented-model"),
+    ),
+    # ⛔ **Appended at the END, never beside the note-types pair.** ``_SPECIFIED``
+    # below picks its entry by POSITION, so an insertion would silently point it
+    # at a different table.
+    Pair(
+        generator="derive_place_types.py",
+        committed="_place_types.py",
+        arguments=_place_types_arguments,
+        rows_argument=3,
+        invented_row=("BADGER", 4321, "An invented key"),
     ),
 )
 """Every derived pair. ``test_every_derivation_script_has_a_round_trip`` guards it."""

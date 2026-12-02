@@ -285,6 +285,20 @@ class RoundTripTool(tool.Tool):
                 "held": citation.get_handle() in person.get_citation_list(),
             }
 
+        if mode == "place":
+            wanted = json.loads(os.environ["GLAPI_ROUND_TRIP_PAYLOAD"])
+            place = database.get_place_from_gramps_id(wanted["place"])
+            enclosed_by = []
+            for ref in place.get_placeref_list():
+                enclosed_by.append(database.get_place_from_handle(ref.ref).get_gramps_id())
+            return {
+                "ok": True,
+                "title": place.get_title(),
+                "name": place.get_name().get_value(),
+                "type": place.get_type().xml_str(),
+                "enclosed_by": enclosed_by,
+            }
+
         blessed, message = writer.blessing(tree_dir)
         if not blessed:
             return {"ok": False, "error": message}
@@ -490,6 +504,62 @@ def test_an_EXISTING_citation_is_cited_again_and_never_copied(tmp_path: Path) ->
             f"the attached citation's {field} changed: {before[field]!r} -> {after[field]!r}"
         )
     assert after["page"] == "folio 12", after
+
+
+def test_a_new_place_is_written_INSIDE_an_existing_one_with_its_type(tmp_path: Path) -> None:
+    """⛔ Slice B's B4, in a real Gramps: the written place has B0's shape.
+
+    B0's default: title = name = the given title, plus a type and ONE
+    ``PlaceRef``. The parent is written by a first document and then named by
+    ``gramps_id`` in a second, which is the motivating shape -- a new county
+    inside a place already in the tree. Driven directly with parsed graphs, for
+    the reason the citation round trip above is.
+    """
+    from gramps_live_api.host import document
+
+    runtime = runtime_or_skip()
+    tree, environ = a_throwaway_tree(tmp_path, runtime)
+
+    first = in_gramps(
+        runtime,
+        environ,
+        tree,
+        "write",
+        document.parse(
+            dict(places=[dict(id="pl0", title="Ashenmoor Shire", type="state")])
+        ).as_dict(),
+    )
+    assert first["ok"], first.get("error")
+    (shire,) = first["written"]["created"]["places"]
+
+    second = in_gramps(
+        runtime,
+        environ,
+        tree,
+        "write",
+        document.parse(
+            dict(
+                places=[
+                    dict(id="pl0", gramps_id=shire),
+                    dict(id="pl1", title="Ashenmoor Vale", type="county", parent="pl0"),
+                ]
+            )
+        ).as_dict(),
+    )
+    assert second["ok"], second.get("error")
+    assert second["written"]["attached"]["places"] == [shire], second["written"]
+    (vale,) = second["written"]["created"]["places"]
+
+    seen = in_gramps(runtime, environ, tree, "place", {"place": vale})
+    assert seen == {
+        "ok": True,
+        "title": "Ashenmoor Vale",
+        "name": "Ashenmoor Vale",
+        "type": "County",
+        "enclosed_by": [shire],
+    }, seen
+    parent = in_gramps(runtime, environ, tree, "place", {"place": shire})
+    assert parent["type"] == "State" and parent["enclosed_by"] == [], parent
 
 
 def test_a_document_proposal_cannot_be_claimed_twice(tmp_path: Path) -> None:
