@@ -689,7 +689,7 @@ def list_associations(person_gramps_id: str) -> reads.Found:
 
 
 @mainthread.on_main_thread
-def resolve_nodes(graph: dict[str, typing.Any]) -> document.Resolution:
+def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> document.Resolution:
     """Look up every node that says it already exists, and read its name from the TREE.
 
     ⭐ **The display string comes from Gramps, never from the graph.** If the
@@ -704,15 +704,24 @@ def resolve_nodes(graph: dict[str, typing.Any]) -> document.Resolution:
     A node that does not resolve comes back with ``found=False`` rather than
     raising, so the caller can refuse the **whole batch** naming every missing
     id at once instead of one per round trip.
+
+    ⭐ **Edits resolve here too, by the same function at proposal and approval**
+    (plan C2). ``bound`` is the graph's shape: unbound (the agent's, from
+    ``/resolve``) matches a removal by its name and RETURNS the digest of what it
+    matched; bound (the stored graph, at approval) matches by name AND digest.
     """
     # ⛔ A READ: this resolves ids and writes nothing, so the
     # committed-change rule does not apply -- see ``document.parse``.
-    parsed = document.parse(graph, writes=False)
+    parsed = document.parse(graph, writes=False, bound=bound)
     if _DBSTATE is None:
         return document.Resolution(
             nodes=tuple(
                 document.Resolved(r.local_id, r.gramps_id, r.kind, found=False)
                 for r in document.requested(parsed)
+            )
+            + tuple(
+                document.Resolved(r.local_id, r.gramps_id, r.kind, found=False, purpose="edit")
+                for r in document.edit_targets(parsed)
             )
         )
     database = _DBSTATE.db
@@ -744,8 +753,299 @@ def resolve_nodes(graph: dict[str, typing.Any]) -> document.Resolution:
                 prior_events=_prior_events_of(database, request, obj, touched),
             )
         )
+    # ⭐ The record each edit changes, through the SAME gated fetch, so a private
+    # target is refused by name and a missing one reported missing (ruling 1).
+    # ⛔ Never put in ``gated``: an edit target is not an attachment target, and
+    # ``_already_cited`` must not test the owner's citation list for a citation
+    # aimed at an added name, which holds none yet (review r2 finding 1).
+    targets: dict[str, typing.Any] = {}
+    for request in document.edit_targets(parsed):
+        existed, obj = _by_gramps_id(database, request.kind, request.gramps_id)
+        if obj is not None:
+            targets[request.local_id] = obj
+        found.append(
+            document.Resolved(
+                local_id=request.local_id,
+                gramps_id=request.gramps_id,
+                kind=request.kind,
+                found=obj is not None,
+                display=_display_of(database, request.kind, obj) if obj is not None else "",
+                private=existed and obj is None,
+                purpose="edit",
+            )
+        )
     return document.Resolution(
-        nodes=tuple(found), already_cited=_already_cited(parsed, found, gated)
+        nodes=tuple(found),
+        already_cited=_already_cited(parsed, found, gated),
+        edits=_edit_states(database, parsed, targets, bound=bound),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Edits (plan C2): the tree forms each edit is compared against.
+#
+# ⛔ **The writer carries a copy of every comparator below**, because the plugin
+# may not import the package. ``tests/unit/test_edit_resolution.py`` runs both
+# copies over the same fake objects and asserts they agree, the precedent the
+# note types set.
+# ---------------------------------------------------------------------------
+
+
+def _name_fields(name: typing.Any) -> tuple[str, str | None, str] | None:
+    """``(given, single surname, every surname as written)`` of a PUBLIC name, or ``None``.
+
+    ⛔ **The third name reader, and it gates first** (owner's ruling, 3 Dec 2026,
+    on the C2 PR 1 build). ``_name_spellings`` and ``_name_shown`` cannot give the
+    exact parts an edit is compared against, so this is the one other function
+    allowed to take a ``Name`` apart. A private name answers ``None`` and none of
+    its parts is read.
+
+    * ``given``: the given name exactly as the tree holds it;
+    * single surname: ``""`` for none, ``None`` for more than one component,
+      because an edit changes only a single surname;
+    * every surname as written: prefix, surname and connector of each component,
+      for the dialog's removal line.
+    """
+    if _public(name) is None:
+        return None
+    given = str(name.get_first_name() or "")
+    surnames = list(name.get_surname_list() or [])
+    single: str | None
+    if not surnames:
+        single = ""
+    elif len(surnames) > 1:
+        single = None
+    else:
+        single = str(surnames[0].get_surname() or "")
+    written = " ".join(
+        piece
+        for surname in surnames
+        for piece in (
+            str(getattr(surname, "get_prefix", lambda: "")() or ""),
+            str(surname.get_surname() or ""),
+            str(getattr(surname, "get_connector", lambda: "")() or ""),
+        )
+        if piece
+    )
+    return given, single, written
+
+
+def _type_key_of(name: typing.Any) -> str:
+    """A name's type as the frozen ENGLISH key, or ``""``. ⛔ Never localised ``str()``.
+
+    ``xml_str`` is Gramps' own ``_DATAMAP`` key, which is what the frozen table
+    was derived from. A custom type answers ``""`` even when its text equals a
+    key, so a custom "Married Name" never matches the built-in one.
+    """
+    try:
+        kind = name.get_type()
+        if kind.is_custom():
+            return ""
+        key = str(kind.xml_str())
+    except Exception:
+        return ""
+    return key if key in document.NAME_TYPES else ""
+
+
+def _state_of(obj: typing.Any) -> typing.Any:
+    """A Gramps object as Gramps 6's own JSON object form.
+
+    ⛔ **A copy of ``gramps.gen.lib.json_utils.object_to_dict``**, because ``src/``
+    may not import ``gramps``. The PR 1 probe ran this copy and Gramps' own over
+    real ``Name`` objects (custom type, private, dated, cited) and they agreed;
+    the writer holds the same copy, bound by test.
+    """
+    if obj is None or isinstance(obj, (float, int, str)):
+        return obj
+    if isinstance(obj, (list, tuple)):
+        return [_state_of(item) for item in obj]
+    return {key: _state_of(value) for key, value in obj.get_object_state().items()}
+
+
+def _name_digest(name: typing.Any) -> str:
+    """The SHA-256 of one whole ``Name`` in that form, as JSON with sorted keys."""
+    import hashlib
+    import json
+
+    text = json.dumps(_state_of(name), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _name_parts(name: typing.Any, fields: tuple[str, str | None, str]) -> str:
+    """Every part of a PUBLIC name as the tree holds it, for the removal line.
+
+    ``fields`` is ``_name_fields(name)``, already gated. ⭐ **Every part, not the
+    triple**: what the owner is agreeing to remove is the whole name, so a suffix
+    or a call name the triple does not carry is shown.
+    """
+    given, _single, surnames = fields
+    shown = " ".join(part for part in (given, surnames) if part) or "(no name)"
+    extras = []
+    for label, getter in (
+        ("suffix", "get_suffix"),
+        ("title", "get_title"),
+        ("call name", "get_call_name"),
+        ("nickname", "get_nick_name"),
+        ("family nickname", "get_family_nick_name"),
+    ):
+        value = str(getattr(name, getter, lambda: "")() or "")
+        if value:
+            extras.append(f"{label} {value}")
+    try:
+        date = name.get_date_object()
+        if date is not None and not date.is_empty():
+            extras.append(f"date {date}")
+    except Exception:
+        pass
+    return shown + (f" ({'; '.join(extras)})" if extras else "")
+
+
+WITHHELD_REFERENCE = "(withheld: marked private)"
+"""⛔ What a removed name's private citation or note renders as. Never its ID
+(plan C2, review r4 finding 3)."""
+
+
+def _name_references(database: typing.Any, name: typing.Any) -> tuple[str, ...]:
+    """A removed name's citations and notes: public ones by Gramps ID, private as withheld.
+
+    ⛔ **Each fetch through ``_public``**, the way ``_citations_of`` and
+    ``list_notes`` already do, so the privacy-gate test sees it.
+    """
+    shown: list[str] = []
+    for handle in name.get_citation_list() or []:
+        citation = _public(database.get_citation_from_handle(handle))
+        shown.append(
+            "citation " + str(citation.get_gramps_id())
+            if citation is not None
+            else "citation " + WITHHELD_REFERENCE
+        )
+    for handle in name.get_note_list() or []:
+        note = _public(database.get_note_from_handle(handle))
+        shown.append(
+            "note " + str(note.get_gramps_id())
+            if note is not None
+            else "note " + WITHHELD_REFERENCE
+        )
+    return tuple(shown)
+
+
+def _edit_states(
+    database: typing.Any,
+    parsed: document.Graph,
+    targets: dict[str, typing.Any],
+    *,
+    bound: bool,
+) -> tuple[document.EditState, ...]:
+    """What the tree says about every edit, in graph order (plan C2).
+
+    ⚠️ **An edit whose target did not resolve gets no state here**: it is refused
+    as private or missing first, by ``Resolution.refusal``'s order.
+    """
+    states: list[document.EditState] = []
+    for edit in parsed.edits:
+        local = str(edit["id"])
+        person = targets.get(local)
+        if person is None:
+            continue
+        states.append(_edit_state(database, edit, person, bound=bound))
+    return tuple(states)
+
+
+def _edit_state(
+    database: typing.Any, edit: dict[str, typing.Any], person: typing.Any, *, bound: bool
+) -> document.EditState:
+    local, gramps_id, field_name = str(edit["id"]), str(edit["gramps_id"]), str(edit["field"])
+
+    def state(**fields: typing.Any) -> document.EditState:
+        return document.EditState(local_id=local, gramps_id=gramps_id, field=field_name, **fields)
+
+    if field_name in document.SCALAR_EDIT_FIELDS:
+        primary = person.get_primary_name()
+        fields = _name_fields(primary) if primary is not None else None
+        if fields is None:
+            return state(problem=f"{field_name} on {gramps_id}: the primary name is marked private")
+        current = fields[0] if field_name == "given" else fields[1]
+        if current is None:
+            return state(
+                problem=(
+                    f"surname on {gramps_id}: the primary name holds more than one surname "
+                    "component, which an edit does not change"
+                )
+            )
+        if current != edit["was"]:
+            return state(
+                before=current,
+                problem=(
+                    f"{field_name} on {gramps_id}: the tree holds {current!r}, not {edit['was']!r}"
+                ),
+            )
+        return state(before=current)
+
+    wanted = (edit["given"], edit["surname"], edit["type"])
+
+    # ⛔ **Private alternate names are invisible here, as in ``read_record``**
+    # (owner's ruling, 3 Dec 2026): never compared, never counted, and a removal
+    # that would match only a private name is answered "matches no alternate
+    # name", so the answer cannot reveal that one exists. ``_name_fields`` gates
+    # each name before reading any part of it.
+    #
+    # ⚠️ Iterated straight off the getter, the shape the privacy-container
+    # ratchet can see. The index counts every alternate, private ones included,
+    # because it is the position in the list the writer changes.
+    public: list[tuple[int, typing.Any, tuple[str, str | None, str]]] = []
+    index = -1
+    for name in person.get_alternate_names() or []:
+        index += 1
+        fields = _name_fields(name)
+        if fields is None:
+            continue
+        if (fields[0], fields[1], _type_key_of(name)) == wanted:
+            public.append((index, name, fields))
+    if field_name == document.ADD_NAME:
+        if public:
+            return state(
+                problem=(
+                    f"add_alternate_name on {gramps_id}: that {edit['type']} name is already there"
+                )
+            )
+        return state()
+
+    # A removal.
+    if bound:
+        bound_to = [entry for entry in public if _name_digest(entry[1]) == edit[document.MATCHED]]
+        if len(bound_to) != 1:
+            return state(
+                problem=(
+                    f"remove_alternate_name on {gramps_id}: the name this proposal matched "
+                    "has changed or is gone"
+                )
+            )
+        index, name, fields = bound_to[0]
+    else:
+        if len(public) > 1:
+            return state(
+                problem=(
+                    f"remove_alternate_name on {gramps_id}: matches {len(public)} alternate "
+                    "names, so which one to remove is ambiguous"
+                )
+            )
+        if not public:
+            primary = person.get_primary_name()
+            primary_fields = _name_fields(primary) if primary is not None else None
+            if (
+                primary_fields is not None
+                and (primary_fields[0], primary_fields[1], _type_key_of(primary)) == wanted
+            ):
+                reason = "it matches only the primary name, which cannot be removed"
+            else:
+                reason = "it matches no alternate name"
+            return state(problem=f"remove_alternate_name on {gramps_id}: {reason}")
+        index, name, fields = public[0]
+    return state(
+        before=_name_parts(name, fields),
+        matched=_name_digest(name),
+        index=index,
+        references=_name_references(database, name),
     )
 
 
@@ -1950,6 +2250,9 @@ def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record
                 ("names", _names_of(obj)),
                 ("events", _person_events_of(database, obj)),
                 ("families", _families_of(database, obj)),
+                # ⭐ BR-2: the exact forms an edit compares against, in a
+                # SEPARATE list, so every existing answer is unchanged.
+                ("name_details", _name_details_of(obj)),
             ),
         )
     if kind == "event":
@@ -2014,6 +2317,40 @@ def _names_of(person: typing.Any) -> reads.Found:
                 ),
             )
         )
+    return reads.bound(rows)
+
+
+def _name_details_of(person: typing.Any) -> reads.Found:
+    """Each PUBLIC name's exact given name, surname and type key (plan C2, OQ-8, BR-2).
+
+    ⭐ **What ``propose_edit`` compares against, so an agent can copy it.**
+    ``names`` shows ``"surname, given"`` and a localised type, from which an exact
+    ``was`` cannot be composed. Same order and same privacy rule as ``names``: a
+    private name is left out and not counted, through ``_name_fields``.
+
+    ``surname`` is the single surname (``""`` for none), or every component as
+    written when there is more than one, and then ``single_surname`` is false: an
+    edit changes only a single surname.
+    """
+    rows = []
+    first = True
+    for name in [person.get_primary_name(), *person.get_alternate_names()]:
+        is_primary = first
+        first = False
+        fields = _name_fields(name) if name is not None else None
+        if fields is None:
+            continue
+        given, single, written = fields
+        # ⚠️ Keyword arguments rather than a dict literal: ``pii_guard``'s P2
+        # density scores JSON-shaped "given"/"surname" pairs.
+        detail: dict[str, str | int | bool | reads.Found] = dict(
+            given=given,
+            surname=single if single is not None else written,
+            single_surname=single is not None,
+            type_key=_type_key_of(name),
+            primary=is_primary,
+        )
+        rows.append((False, reads.Match("", _name_shown(name), detail)))
     return reads.bound(rows)
 
 

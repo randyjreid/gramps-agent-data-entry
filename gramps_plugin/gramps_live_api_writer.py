@@ -403,6 +403,320 @@ def _place_types_or_refuse(graph, place_type_class):
         _place_type_name(spec)
 
 
+# ---------------------------------------------------------------------------
+# Edits to records already in the tree (plan C2, PR 1: person names)
+# ---------------------------------------------------------------------------
+
+ADD_NAME = "add_alternate_name"
+REMOVE_NAME = "remove_alternate_name"
+SCALAR_EDIT_FIELDS = ("given", "surname")
+EDIT_FIELDS = ("given", "surname", ADD_NAME, REMOVE_NAME)
+"""The fields this writer applies. A copy of the package's ``EDIT_FIELDS`` keys,
+bound by ``tests/unit/test_edit_writer.py``; an edit naming anything else is
+refused before the transaction."""
+
+ACCEPTED_NAME_TYPES = (
+    ("Also Known As", "AKA"),
+    ("Birth Name", "BIRTH"),
+    ("Married Name", "MARRIED"),
+)
+"""⛔ The name types this writer will write: ``(key, NameType attribute)``.
+
+A copy of the package's frozen table, for the reason ``ACCEPTED_NOTE_TYPES`` is
+one: this file may not import the package. ``tests/unit/test_name_types_table.py``
+binds it to the rows. ⭐ The KEY is the wire spelling (``Also Known As``) and the
+attribute is what ``getattr`` resolves on Gramps' own class, never an integer."""
+
+
+class StaleEdit(ValueError):
+    """An edit's expectation about the tree no longer holds. Nothing was written."""
+
+
+def _edits_of(graph):
+    return list(graph.get("edits") or [])
+
+
+def _given_of(name):
+    """A name's given name, exactly as the tree holds it. The accessor's twin."""
+    return str(name.get_first_name() or "")
+
+
+def _surname_of(name):
+    """The single surname, ``""`` for none, ``None`` for more than one. The accessor's twin."""
+    surnames = list(name.get_surname_list() or [])
+    if not surnames:
+        return ""
+    if len(surnames) > 1:
+        return None
+    return str(surnames[0].get_surname() or "")
+
+
+def _type_key_of(name):
+    """The type as the frozen English key, ``""`` for custom or unknown. The accessor's twin."""
+    try:
+        kind = name.get_type()
+        if kind.is_custom():
+            return ""
+        key = str(kind.xml_str())
+    except Exception:
+        return ""
+    return key if key in [key for key, _attribute in ACCEPTED_NAME_TYPES] else ""
+
+
+def _state_of(obj):
+    """Gramps 6's JSON object form. The accessor's twin of ``json_utils.object_to_dict``."""
+    if obj is None or isinstance(obj, (float, int, str)):
+        return obj
+    if isinstance(obj, (list, tuple)):
+        return [_state_of(item) for item in obj]
+    return {key: _state_of(value) for key, value in obj.get_object_state().items()}
+
+
+def _name_digest(name):
+    """SHA-256 of one whole ``Name`` in that form, JSON with sorted keys. The accessor's twin."""
+    import hashlib
+    import json
+
+    text = json.dumps(_state_of(name), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _triple(name):
+    return (_given_of(name), _surname_of(name), _type_key_of(name))
+
+
+def _wanted(edit):
+    return (str(edit.get("given")), str(edit.get("surname")), str(edit.get("type")))
+
+
+def _bound_index(names, edit):
+    """The ONE alternate name a removal is bound to, by triple AND digest, or raise."""
+    matched = edit.get("matched")
+    if not isinstance(matched, str) or not matched:
+        raise StaleEdit(
+            f"edit {edit.get('id')!r} removes a name but carries no 'matched', so it is "
+            "bound to nothing. Nothing was written."
+        )
+    hits = [
+        index
+        for index, name in enumerate(names)
+        if _triple(name) == _wanted(edit) and _name_digest(name) == matched
+    ]
+    if len(hits) != 1:
+        raise StaleEdit(
+            f"edit {edit.get('id')!r} (remove_alternate_name on {edit.get('gramps_id')}): "
+            "the name this proposal matched has changed or is gone. Nothing was written."
+        )
+    return hits[0]
+
+
+def edit_befores(dbstate, graph):
+    """Every edit's before-value, re-checking each ``was``. ⛔ Raises ``StaleEdit``.
+
+    ⭐ Called after the dialog (a second line behind the re-resolve) and again by
+    ``write`` before the transaction opens. ⚠️ **Deliberately narrow** (plan C2,
+    review r1 finding 2): it re-checks the values the proposal expected, and
+    binds each removal to its digest; it does not re-resolve privacy.
+    """
+    database = dbstate.db
+    out = []
+    for edit in _edits_of(graph):
+        local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
+        if field not in EDIT_FIELDS:
+            raise StaleEdit(
+                f"edit {local!r} names the field {field!r}, which this writer does not apply"
+            )
+        person = database.get_person_from_gramps_id(gramps_id)
+        if person is None:
+            raise StaleEdit(
+                f"edit {local!r}: {gramps_id} is not in this tree. Nothing was written."
+            )
+        entry = {"id": local, "gramps_id": gramps_id, "field": field}
+        if field in SCALAR_EDIT_FIELDS:
+            primary = person.get_primary_name()
+            current = _given_of(primary) if field == "given" else _surname_of(primary)
+            if current is None:
+                raise StaleEdit(
+                    f"edit {local!r} (surname on {gramps_id}): the primary name now holds "
+                    "more than one surname component. Nothing was written."
+                )
+            if current != edit.get("was"):
+                raise StaleEdit(
+                    f"edit {local!r} ({field} on {gramps_id}): the tree now holds "
+                    f"{current!r}, not {edit.get('was')!r}. Nothing was written."
+                )
+            entry["before"] = current
+        elif field == REMOVE_NAME:
+            names = list(person.get_alternate_names() or [])
+            index = _bound_index(names, edit)
+            entry["before"] = {"index": index, "name": _state_of(names[index])}
+        else:
+            entry["before"] = ""
+        out.append(entry)
+    return out
+
+
+def _name_types_or_refuse(graph, name_type_class):
+    """⛔ The note-type check's twin: refuse before the transaction if this Gramps drifted.
+
+    Scoped to a document that adds or removes an alternate name. Each accepted
+    key's attribute must still be an integer on the RUNNING class, and that
+    value must still be Gramps' type for that key.
+    """
+    named = [edit for edit in _edits_of(graph) if edit.get("field") in (ADD_NAME, REMOVE_NAME)]
+    if not named:
+        return
+    drifted = []
+    for key, attribute in ACCEPTED_NAME_TYPES:
+        value = getattr(name_type_class, attribute, None)
+        if not isinstance(value, int) or isinstance(value, bool):
+            drifted.append(key)
+            continue
+        try:
+            if name_type_class(value).xml_str() != key:
+                drifted.append(key)
+        except Exception:
+            drifted.append(key)
+    if drifted:
+        raise ValueError(
+            "this Gramps no longer declares the name types this tool was built against: "
+            + ", ".join(drifted)
+            + ". Nothing has been written, and the whole document was refused."
+        )
+    keys = [key for key, _attribute in ACCEPTED_NAME_TYPES]
+    for edit in named:
+        if edit.get("type") not in keys:
+            raise ValueError(
+                f"edit {edit.get('id')!r} asks for the name type {edit.get('type')!r}, which "
+                "is not one this tool writes. Nothing has been written."
+            )
+
+
+def _attribute_of(key):
+    for accepted, attribute in ACCEPTED_NAME_TYPES:
+        if accepted == key:
+            return attribute
+    raise ValueError(f"{key!r} is not a name type this tool writes")
+
+
+def _shown(given, surname, key):
+    return " ".join(part for part in (given, surname) if part) + f" ({key})"
+
+
+def _apply_edits(database, trans, edits, handles, kinds, name_class, surname_class, type_class):
+    """⭐ The edits pass: each person fetched once, all its edits applied, committed once.
+
+    ⛔ **Fixed apply order within one person**, so the recorded positions are
+    unambiguous: removals first, in descending original index; then additions,
+    appended in graph order; then ``given`` and ``surname``.
+
+    Returns ``(applied, pending)``: the journal entries in apply order, and the
+    additions whose restore payload is read after the citations pass, because a
+    citation attached to an added name in this same write is part of that name.
+    """
+    applied = []
+    pending = []
+    order = list(dict.fromkeys(str(edit.get("gramps_id")) for edit in edits))
+    for gramps_id in order:
+        mine = [edit for edit in edits if str(edit.get("gramps_id")) == gramps_id]
+        person = database.get_person_from_gramps_id(gramps_id)
+        if person is None:
+            raise StaleEdit(f"{gramps_id} is not in this tree. Nothing was written.")
+        handle = person.get_handle()
+        names = list(person.get_alternate_names() or [])
+        changed_names = False
+        removals = sorted(
+            (
+                (_bound_index(names, edit), edit)
+                for edit in mine
+                if edit.get("field") == REMOVE_NAME
+            ),
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+        for index, edit in removals:
+            gone = names.pop(index)
+            changed_names = True
+            applied.append(
+                {
+                    "id": edit.get("id"),
+                    "gramps_id": gramps_id,
+                    "field": REMOVE_NAME,
+                    "before": _shown(_given_of(gone), _surname_of(gone) or "", _type_key_of(gone)),
+                    "after": "",
+                    "restore": {"index": index, "name": _state_of(gone)},
+                }
+            )
+        for edit in mine:
+            if edit.get("field") != ADD_NAME:
+                continue
+            name = name_class()
+            if edit.get("given"):
+                name.set_first_name(str(edit["given"]))
+            if edit.get("surname"):
+                surname = surname_class()
+                surname.set_surname(str(edit["surname"]))
+                name.add_surname(surname)
+            name.set_type(type_class(getattr(type_class, _attribute_of(edit.get("type")))))
+            names.append(name)
+            index = len(names) - 1
+            changed_names = True
+            entry = {
+                "id": edit.get("id"),
+                "gramps_id": gramps_id,
+                "field": ADD_NAME,
+                "before": "",
+                "after": _shown(str(edit.get("given")), str(edit.get("surname")), edit.get("type")),
+                "restore": {"index": index, "name": None},
+            }
+            applied.append(entry)
+            pending.append((entry, handle, index))
+            # ⭐ A citation names this edit to cite the added name: the target is
+            # the person's handle AND the name's position, so ``_attach`` can
+            # reach the name (plan C2, OQ-3).
+            handles[edit["id"]] = (handle, index)
+            kinds[edit["id"]] = "name"
+        if changed_names:
+            person.set_alternate_names(names)
+        primary = person.get_primary_name()
+        for field in SCALAR_EDIT_FIELDS:
+            for edit in mine:
+                if edit.get("field") != field:
+                    continue
+                now = str(edit.get("now"))
+                if field == "given":
+                    before = _given_of(primary)
+                    if before != edit.get("was"):
+                        raise StaleEdit(f"edit {edit.get('id')!r}: the tree holds {before!r}")
+                    primary.set_first_name(now)
+                    restore = {"before": before}
+                else:
+                    surnames = list(primary.get_surname_list() or [])
+                    before = _surname_of(primary)
+                    if before is None or before != edit.get("was"):
+                        raise StaleEdit(f"edit {edit.get('id')!r}: the tree holds {before!r}")
+                    if surnames:
+                        surnames[0].set_surname(now)
+                        restore = {"before": before, "surname_created": False}
+                    else:
+                        surname = surname_class()
+                        surname.set_surname(now)
+                        primary.add_surname(surname)
+                        restore = {"before": before, "surname_created": True}
+                applied.append(
+                    {
+                        "id": edit.get("id"),
+                        "gramps_id": gramps_id,
+                        "field": field,
+                        "before": before,
+                        "after": now,
+                        "restore": restore,
+                    }
+                )
+        database.commit_person(person, trans)
+    return applied, pending, order
+
+
 _BY_GRAMPS_ID = {
     "person": "get_person_from_gramps_id",
     "place": "get_place_from_gramps_id",
@@ -520,6 +834,22 @@ def write(dbstate, graph):
         from gramps.gen.lib import PlaceRef, PlaceType
 
         _place_types_or_refuse(graph, PlaceType)
+
+    # ⛔ **Edits are pre-flighted BEFORE the transaction opens** (plan C2): the
+    # name types against the RUNNING Gramps, then every ``was`` and every
+    # removal's digest, so a stale edit refuses the whole document with nothing
+    # created. ``NameType`` is imported only for a graph with edits, so every
+    # other graph is written by exactly the calls it always was.
+    edits = _edits_of(graph)
+    NameType = None
+    if edits:
+        from gramps.gen.lib import NameType
+
+        _name_types_or_refuse(graph, NameType)
+        edit_befores(dbstate, graph)
+    applied = []
+    pending_names = []
+    edited_people = []
 
     with DbTxn(("Document: " + str(title))[:80], database) as trans:
         # --- the source ------------------------------------------------------
@@ -801,6 +1131,16 @@ def write(dbstate, graph):
             family.add_event_ref(ref)
             database.commit_family(family, trans)
 
+        # --- edits to records already in the tree (plan C2) ------------------
+        #
+        # ⭐ After families and BEFORE citations, so a citation in this same
+        # graph can be attached to a name added here. Each person is fetched
+        # once, every edit on it applied, and it is committed once.
+        if edits:
+            applied, pending_names, edited_people = _apply_edits(
+                database, trans, edits, handles, kinds, Name, Surname, NameType
+            )
+
         # --- citations, attached to whatever they support --------------------
         for spec in graph.get("citations") or []:
             existing = _existing(database, "citation", spec)
@@ -840,6 +1180,14 @@ def write(dbstate, graph):
             for target, kind in _attachment_targets(handles, kinds, spec.get("attach_to")):
                 _attach(database, trans, target, kind, "note", note_handle)
 
+        # ⭐ An added name's restore payload is read LAST, so a citation attached
+        # to it in this same write is part of the recorded name and undo's
+        # "is this still the name that was added?" check holds (plan C2, E5).
+        for entry, person_handle, index in pending_names:
+            entry["restore"]["name"] = _state_of(
+                database.get_person_from_handle(person_handle).get_alternate_names()[index]
+            )
+
         # ⭐ How many commits this transaction holds, read as the LAST statement
         # inside the block, before it commits. Gramps 6.0.8's ``DbTxn.add`` runs
         # on every commit and ``__len__`` is "the number of commits associated
@@ -870,7 +1218,12 @@ def write(dbstate, graph):
     #
     # So the caller summarises. It already imports ``document``, it is already
     # host code, and it never touches the database.
-    return {"created": created, "attached": attached, "commits": commits}
+    result = {"created": created, "attached": attached, "commits": commits}
+    # ⭐ Only for a graph with edits, so every other result is exactly as before.
+    if edits:
+        result["edited"] = {"people": list(edited_people)}
+        result["edits"] = applied
+    return result
 
 
 _COMMIT = {
@@ -932,6 +1285,20 @@ def _attach(database, trans, target, kind, what, handle):
     ``_attachment_targets`` -- which is where the deduplication lives. Resolving
     here per local id is what allowed one record to be attached to twice.
     """
+    # ⭐ An ADDED alternate name (plan C2, OQ-3). Its target is ``(person
+    # handle, position)``: fetch the person, take that name, cite it, commit the
+    # person. Every other kind takes the path below, unchanged.
+    if kind == "name":
+        try:
+            person_handle, index = target
+            person = database.get_person_from_handle(person_handle)
+            name = person.get_alternate_names()[index]
+            if what != "citation" or name.add_citation(handle) is False:
+                return
+            database.commit_person(person, trans)
+        except Exception:
+            traceback.print_exc()
+        return
     if not target or kind not in _COMMIT:
         return
     getter, committer = _COMMIT[kind]

@@ -63,6 +63,7 @@ from gramps_live_api.host import document, outcomes, paths, reads
 TOOL_NAMES = frozenset(
     {
         "propose_document",
+        "propose_edit",
         "approve_document",
         "find_people",
         "find_place",
@@ -88,7 +89,8 @@ TOOL_NAMES = frozenset(
 """The whole surface, and the tests assert the server's own answer equals this.
 
 ⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
-then twenty, and it is now twenty-one**, and the number was never the invariant.
+then twenty, then twenty-one, and it is now twenty-two**, and the number was never
+the invariant.
 What criterion 1 is actually about survives the note flow's retirement
 unchanged: the surface is asserted against what the server exposes rather than against a comment.
 ⛔ **``approve_document`` still answers *shown*, not *written*.** What the owner
@@ -182,6 +184,7 @@ not in Gramps' vocabulary and the date will not parse.
 
 The graph's groups are exactly: people, places, events, source, citations,
 families, notes. Any other top-level key is refused by name.
+propose_edit also takes "edits", to change records already in the tree.
 """
 
 
@@ -364,7 +367,9 @@ READ_RECORD_DESCRIPTION = (
     "guessed before relying on it. kind is optional; pass it (person, family, "
     "event, place, source, citation or note) only if told the ID is held by two "
     "kinds. An ID not in the tree answers found false. A private record is "
-    "refused by name. Every list is capped at 25 and says when it is."
+    "refused by name. Every list is capped at 25 and says when it is. A person "
+    "also carries name_details: each public name's exact given, surname and "
+    "type_key, which propose_edit compares against."
 )
 
 ANCESTORS_DESCRIPTION = (
@@ -446,7 +451,8 @@ DOCUMENT_STATUS_DESCRIPTION = (
     "Call it after approve_document; it never waits. state: pending (stored, not "
     "sent); withdrawn (withdraw_document was called; it can never be approved); "
     "dispatched (Gramps has it, dialog not yet open); shown (dialog open); "
-    "written, with the Gramps IDs created and attached; unchanged (approved, but "
+    "written, with the Gramps IDs created and attached, and edited when existing "
+    "records were changed; unchanged (approved, but "
     "the tree already held everything); cancelled; refused (reason says why); "
     "failed (an error before writing, nothing written); unknown (nothing recorded "
     "says how it ended, e.g. Gramps closed or is still finishing: check the tree "
@@ -469,6 +475,62 @@ PENDING_DOCUMENTS_DESCRIPTION = (
     "propose_document returned. Use it to find dropped drafts and withdraw them. It "
     "reads the store only; withdraw_document checks fully before it acts."
 )
+
+
+PROPOSE_EDIT_DESCRIPTION = """\
+Change named fields of a PERSON already in the tree, as ONE graph. Writes nothing;
+returns a proposal id and a preview. Then approve_document: the owner sees every
+change as before -> after.
+
+*** READ THE RECORD FIRST with read_record. Its "name_details" give each name's
+exact "given", "surname" and "type_key"; copy them. A value that does not match
+the tree as it is now REFUSES the whole proposal, at proposal and again at
+approval. ***
+
+The graph is the propose_document graph plus "edits", a list. Each edit has
+"id" (yours), "gramps_id" (the person) and "field", and every value is a string:
+ given:   "was" (the given name now), "now" (the new one)
+ surname: "was" (the single surname now, "" for none), "now"
+ add_alternate_name:    "given", "surname", "type"
+ remove_alternate_name: "given", "surname", "type", exactly as read_record shows
+   that alternate name; the server binds it to that exact name
+Only given and surname carry "was"; an added or removed name carries the name
+itself. "type" is one of: Also Known As, Birth Name, Married Name.
+
+One edit per field per person. "now" may not be empty, equal "was", start or
+end with a space, hold two spaces in a row, or hold a tab or line break. The
+primary name cannot be removed, and a surname of more than one part cannot be
+edited. To cite an ADDED name, put its edit id in a citation's "attach_to" (with
+no other target on the same person). No other edit can be cited, and a note
+cannot be attached to an edit. A private person is refused by name.
+"""
+
+EDITS_BELONG_TO_PROPOSE_EDIT = (
+    "propose_document does not take 'edits': it only creates records and attaches "
+    "to records already in the tree. To change a field of a record already in the "
+    "tree, use propose_edit. Nothing was stored."
+)
+"""⛔ Why ``propose_document`` refuses ``edits`` (plan C2, E4c): so its own
+description, which says a top-level key that is not a group is refused, stays
+true."""
+
+
+def _bind_removals(graph: dict[str, Any], matched: Mapping[str, str]) -> dict[str, Any]:
+    """``graph`` with each removal carrying the server's ``matched`` digest.
+
+    ⛔ **The server writes it, never the agent** (plan C2, review r3 finding 1);
+    the caller then parses the result in the BOUND shape, so a removal the
+    ``/resolve`` answer gave no digest for is refused rather than stored.
+    """
+    bound = dict(graph)
+    edits = []
+    for edit in graph.get("edits") or []:
+        entry = dict(edit)
+        if entry.get("field") == document.REMOVE_NAME and str(entry.get("id")) in matched:
+            entry[document.MATCHED] = matched[str(entry.get("id"))]
+        edits.append(entry)
+    bound["edits"] = edits
+    return bound
 
 
 class Tools:
@@ -499,7 +561,28 @@ class Tools:
         the note flow approved at is retired.
 
         ⛔ **Nothing is written to the tree.** This returns a preview and an id.
+
+        ⛔ **``edits`` is refused by name** (plan C2, review r1 finding 4): changes
+        to records already in the tree go through ``propose_edit``, so this
+        tool's description, which says a top-level key that is not a group is
+        refused, stays true.
         """
+        if isinstance(graph, dict) and "edits" in graph:
+            raise ToolRefusal(EDITS_BELONG_TO_PROPOSE_EDIT)
+        return self._propose(graph)
+
+    def propose_edit(self, graph: dict[str, object]) -> dict[str, object]:
+        """Validate changes to records already in the tree, and store them for approval.
+
+        ⭐ **The same backend as ``propose_document``** (plan C2, OQ-6): the same
+        parse, the same store, then ``approve_document``. Only the description
+        differs, because ``propose_document``'s has no room left to document
+        ``edits``.
+        """
+        return self._propose(graph)
+
+    def _propose(self, graph: dict[str, object]) -> dict[str, object]:
+        """Parse, resolve against the live tree, bind removals, store. Writes nothing."""
         parsed = document.parse(graph)
 
         # ⭐ Validate every gramps_id against the LIVE tree by KEYED lookup.
@@ -508,7 +591,7 @@ class Tools:
         # was reported missing, while /find/events answers the same empty result
         # for "no such person" and for "a person with no events", so a
         # nonexistent person passed. **A search is not an existence check.**
-        missing, already_cited = self._resolve_ids(parsed)
+        missing, already_cited, unappliable, matched = self._resolution(parsed)
         if missing:
             # ⛔ The advice comes from ``document.how_to_resolve_them()`` rather
             # than being spelled again here. Two copies of one sentence is how
@@ -528,6 +611,20 @@ class Tools:
         # refusal stays: the tree can change in between.
         if already_cited:
             raise ToolRefusal(document.already_cited_message(already_cited))
+        # ⛔ **A stale, duplicate or unmatched edit is refused HERE**, before
+        # anything is stored (plan C2, E3 and E11b), with ``document``'s one copy
+        # of the message. The approval-side re-resolve refuses it again.
+        if unappliable:
+            raise ToolRefusal(document.unappliable_message(unappliable))
+
+        stored = parsed.as_dict()
+        if parsed.edits:
+            # ⛔ **Each removal is bound to the name the tree matched** (review r3
+            # finding 1): the server writes ``matched`` from ``/resolve``, never
+            # the agent. Then the graph about to be stored is parsed in the BOUND
+            # shape, so a removal with no digest can never be stored.
+            stored = _bind_removals(stored, matched)
+            parsed = document.parse(stored, bound=True)
 
         settings = config.load(self._environ)
         if settings.copy_path is None:
@@ -674,15 +771,22 @@ class Tools:
         if answer["state"] not in (outcomes.WRITTEN, outcomes.UNCHANGED):
             answer["created"] = None
             answer["attached"] = None
+            answer.pop("edited", None)
             return answer
         created = answer.get("created") or {}
         attached = answer.get("attached") or {}
-        shown = self._visible(written_in if isinstance(written_in, list) else [], created, attached)
+        trees = written_in if isinstance(written_in, list) else []
+        shown = self._visible(trees, created, attached)
         if shown is None:
             answer["created"] = None
             answer["attached"] = None
         else:
             answer["created"], answer["attached"] = shown
+        # ⭐ ``edited`` through the SAME ``/visible`` gate, and only when the write
+        # edited something (plan C2, BR-3): every other answer is unchanged.
+        if "edited" in answer:
+            checked = self._visible(trees, answer.get("edited") or {}, {})
+            answer["edited"] = None if checked is None else checked[0]
         return answer
 
     def withdraw_document(self, proposal_id: str) -> dict[str, object]:
@@ -774,7 +878,9 @@ class Tools:
         if isinstance(record.get("created"), str):
             entry["created"] = record["created"]
         try:
-            parsed = document.parse(record["graph"])
+            # ⛔ ``bound=True``: a stored graph's removals carry the server's
+            # ``matched`` (plan C2). Unbound would refuse every stored removal.
+            parsed = document.parse(record["graph"], bound=True)
             entry["summary"] = document.summary(parsed)
             entry["preview"] = document.caller_preview(parsed)
         except Exception:
@@ -908,14 +1014,22 @@ class Tools:
         except OSError as failure:
             raise ToolRefusal(f"the Gramps host is not answering: {failure}") from None
 
-    def _resolve_ids(self, parsed: document.Graph) -> tuple[list[str], list[tuple[str, str]]]:
-        """The Gramps IDs the OPEN tree does not hold, and the already-cited pairs.
+    def _resolution(
+        self, parsed: document.Graph
+    ) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]], dict[str, str]]:
+        """Missing ids, already-cited pairs, unappliable edits, and each removal's digest.
 
-        ⭐ Both come from one ``/resolve`` answer, computed by ``resolve_nodes`` --
-        the function approval uses -- so proposal and approval decide alike.
+        ⭐ All four come from one ``/resolve`` answer, computed by ``resolve_nodes``
+        -- the function approval uses -- so proposal and approval decide alike.
+
+        ⛔ **It runs whenever the graph names a record OR carries an edit** (plan
+        C2, review r4 finding 1). An edit-only graph requests no node, and
+        returning early for it would store an edit nothing had checked. With
+        Gramps closed ``/resolve`` fails and the proposal is refused, as for an
+        attach id.
         """
-        if not document.requested(parsed):
-            return [], []
+        if not document.requested(parsed) and not parsed.edits:
+            return [], [], [], {}
         answer = self._post("/resolve", parsed.as_dict())
         rows = answer.get("missing")
         missing = [str(x) for x in rows] if isinstance(rows, list) else []
@@ -925,7 +1039,19 @@ class Tools:
             for row in cited:
                 if isinstance(row, dict):
                     pairs.append((str(row.get("citation")), str(row.get("target"))))
-        return missing, pairs
+        unappliable: list[tuple[str, str]] = []
+        refused = answer.get("unappliable")
+        if isinstance(refused, list):
+            for row in refused:
+                if isinstance(row, dict):
+                    unappliable.append((str(row.get("id")), str(row.get("reason"))))
+        matched: dict[str, str] = {}
+        bound = answer.get("matched")
+        if isinstance(bound, list):
+            for row in bound:
+                if isinstance(row, dict):
+                    matched[str(row.get("id"))] = str(row.get("digest"))
+        return missing, pairs, unappliable, matched
 
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:
         """A POST to the host, answered as JSON."""
@@ -1097,6 +1223,10 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="propose_document", description=PROPOSE_DOCUMENT_DESCRIPTION)
     def propose_document(graph: dict[str, object]) -> dict[str, object]:
         return tools.propose_document(graph)
+
+    @server.tool(name="propose_edit", description=PROPOSE_EDIT_DESCRIPTION)
+    def propose_edit(graph: dict[str, object]) -> dict[str, object]:
+        return tools.propose_edit(graph)
 
     @server.tool(name="approve_document", description=APPROVE_DOCUMENT_DESCRIPTION)
     def approve_document(proposal_id: str) -> dict[str, object]:

@@ -74,7 +74,13 @@ from typing import Any
 
 import pytest
 
-from gramps_live_api.core import _note_types, _place_types, _specified_containers, _unrenderable
+from gramps_live_api.core import (
+    _name_types,
+    _note_types,
+    _place_types,
+    _specified_containers,
+    _unrenderable,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
@@ -191,6 +197,20 @@ def _place_types_arguments() -> list[Any]:
     ]
 
 
+def _name_types_arguments() -> list[Any]:
+    """``derive_name_types.emit``'s arguments, from the committed vocabulary (plan C2, E6).
+
+    As for place types, ``DATAMAP_LIST`` and ``EXCLUDED_FROM_ACCEPTED`` are read
+    by ``emit`` off the generator itself, so the round trip binds them for real.
+    """
+    return [
+        list(_name_types.SOURCE_DIGESTS),
+        _name_types.GRAMPS_VERSION_TUPLE,
+        _name_types.GRAMPS_PACKAGING_VERSION,
+        list(_name_types.NAME_TYPE_ROWS),
+    ]
+
+
 PAIRS: tuple[Pair, ...] = (
     Pair(
         generator="derive_unrenderable.py",
@@ -220,6 +240,14 @@ PAIRS: tuple[Pair, ...] = (
         generator="derive_place_types.py",
         committed="_place_types.py",
         arguments=_place_types_arguments,
+        rows_argument=3,
+        invented_row=("BADGER", 4321, "An invented key"),
+    ),
+    # ⛔ Appended at the END, for the reason the place-types pair is.
+    Pair(
+        generator="derive_name_types.py",
+        committed="_name_types.py",
+        arguments=_name_types_arguments,
         rows_argument=3,
         invented_row=("BADGER", 4321, "An invented key"),
     ),

@@ -349,6 +349,9 @@ HOST_MODULES = (
     # ⚠️ The place-type table, for the same reason: ``host.document`` validates
     # a new place's ``type`` against it.
     "core._place_types",
+    # ⚠️ The name-type table, for the same reason: ``host.document`` validates
+    # an added or removed alternate name's ``type`` against it (plan C2).
+    "core._name_types",
     # ⚠️ **The render guard and the committed table it reads.**
     # ``host.document`` refuses the approval text at its rendering seam, so a
     # package missing either of these starts no host -- and the one it would
