@@ -157,13 +157,13 @@ def _restore_urlopen() -> Any:
 
 # ---------------------------------------------------------------------------
 # Every live-read tool reaches its route, with its parameters
-# ⭐ All THIRTEEN of them, through the registered MCP wrappers -- not six,
+# ⭐ All FIFTEEN of them, through the registered MCP wrappers -- not six,
 #    and not by calling Tools directly. Both were true of the first version.
 # ---------------------------------------------------------------------------
 
 # ⭐ (tool name, keyword arguments, the route it must reach, the query it must send)
 #
-# ⛔ **All thirteen live reads, not the six this started with.** The first
+# ⛔ **All fifteen live reads, not the six this started with.** The first
 # version covered six and a section heading above it said *every live read*,
 # which was false in the file that exists to stop exactly that kind of claim.
 # A regression in any of the other seven passed the suite untouched.
@@ -218,6 +218,14 @@ LIVE_READS: tuple[tuple[str, dict[str, Any], str, dict[str, str]], ...] = (
     # ⚠️ The other argument-free read. It rides the route that already carried
     # the name, so what is asserted here is the WIRING, not a new capability.
     ("tree_name", {}, "/health", {}),
+    # ⭐ One record by Gramps ID. Both arguments, so a wrapper that dropped kind
+    # or swapped the two is caught here.
+    (
+        "read_record",
+        {"gramps_id": "X0001", "kind": "source"},
+        "/find/record",
+        {"gramps_id": "X0001", "kind": "source"},
+    ),
 )
 
 # ⛔ Tools whose DEFAULT for a second argument is what a caller usually gets, so
@@ -227,6 +235,9 @@ LIVE_READ_DEFAULTS: tuple[tuple[str, dict[str, Any], str, dict[str, str]], ...] 
     ("list_notes", {"gramps_id": "X0001"}, "/find/notes", {"kind": "person"}),
     ("list_citations", {"gramps_id": "X0001"}, "/find/citations", {"kind": "person"}),
     ("changed_since", {"since": "2026-08-01"}, "/find/changed", {"kind": "people"}),
+    # ⛔ EMPTY, not "person". A default of any one kind turns a lookup of a
+    # source ID into found false for a record that exists.
+    ("read_record", {"gramps_id": "X0001"}, "/find/record", {"kind": ""}),
 )
 
 

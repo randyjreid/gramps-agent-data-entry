@@ -195,8 +195,8 @@ The tools, in two groups.
 
 **Live reads of the open tree**: `find_people`, `find_place`, `find_source`, `find_citation`,
 `find_families`, `find_orphans`, `list_events`, `list_family_events`, `list_citations`,
-`list_associations`, `list_notes`, `tree_totals`, `tree_name`, `changed_since`. These answer from the database
-Gramps currently has open.
+`list_associations`, `list_notes`, `tree_totals`, `tree_name`, `changed_since`, `read_record`.
+These answer from the database Gramps currently has open.
 
 `find_families` is its own tool and is the one to run before adding children or a family event;
 missing it is how a second household gets created for a couple who already have one.
