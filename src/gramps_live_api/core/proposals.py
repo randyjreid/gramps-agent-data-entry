@@ -34,6 +34,7 @@ stored.*
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -70,6 +71,38 @@ class ProposalNotFound(ProposalError):
     """
 
 
+class ProposalWithdrawn(ProposalError):
+    """The proposal was withdrawn, so it can never be approved (M3, W1)."""
+
+
+def withdrawn(claimed: str) -> bool:
+    """Whether the claim file at ``claimed`` records a withdrawal.
+
+    True only when it holds a JSON object whose ``"withdrawn"`` value is a
+    string. ⛔ Any read or parse failure is False: a claim this cannot read is
+    treated as a dispatch, which refuses approval either way.
+    """
+    try:
+        with open(claimed, encoding="utf-8") as handle:
+            record = json.load(handle)
+    except Exception:
+        return False
+    return isinstance(record, dict) and isinstance(record.get("withdrawn"), str)
+
+
+def _claimed_refusal(claimed: str, proposal_id: str) -> ProposalError:
+    """The refusal for a proposal whose claim file exists: withdrawn, or dispatched."""
+    if withdrawn(claimed):
+        return ProposalWithdrawn(
+            f"document proposal {proposal_id!r} was withdrawn and cannot be approved. "
+            "Propose it again if it is still wanted."
+        )
+    return ProposalError(
+        f"document proposal {proposal_id!r} has already been dispatched. "
+        "Propose it again if you need to show it once more."
+    )
+
+
 def claim_document(path: str, claimed: str, proposal_id: str) -> dict[str, Any]:
     """Take a document proposal exactly once, and return what it held.
 
@@ -94,8 +127,9 @@ def claim_document(path: str, claimed: str, proposal_id: str) -> dict[str, Any]:
     stated reason was not, and under two genuinely concurrent calls POSIX would
     have silently replaced the claim and opened two dialogs.
 
-    Raises ``ProposalNotFound`` if there is nothing to claim and
-    ``ProposalError`` if somebody already claimed it.
+    Raises ``ProposalNotFound`` if there is nothing to claim,
+    ``ProposalWithdrawn`` if the claim is a withdrawal (both refusal branches),
+    and ``ProposalError`` if somebody already dispatched it.
     """
     try:
         with open(path, encoding="utf-8") as handle:
@@ -106,15 +140,14 @@ def claim_document(path: str, claimed: str, proposal_id: str) -> dict[str, Any]:
                 f"document proposal {proposal_id!r} has already been dispatched. "
                 "Propose it again if you need to show it once more."
             ) from None
+        if os.path.exists(claimed):
+            raise _claimed_refusal(claimed, proposal_id) from None
         raise ProposalNotFound(f"no document proposal called {proposal_id!r}") from None
 
     try:
         descriptor = os.open(claimed, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        raise ProposalError(
-            f"document proposal {proposal_id!r} has already been dispatched. "
-            "Propose it again if you need to show it once more."
-        ) from None
+        raise _claimed_refusal(claimed, proposal_id) from None
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(body)
 
@@ -126,6 +159,69 @@ def claim_document(path: str, claimed: str, proposal_id: str) -> dict[str, Any]:
         os.unlink(path)
 
     return dict(json.loads(body))
+
+
+def withdraw_document(path: str, claimed: str, proposal_id: str) -> bool:
+    """Make a stored proposal impossible to approve. Returns whether THIS call withdrew it.
+
+    ⛔ **It takes the SAME lock as ``claim_document``**: ``<id>.claimed.json``
+    created with ``O_CREAT | O_EXCL``. A rename to some other name was the
+    alternative and it can be shown breaking: approve reads the original,
+    withdraw renames it away, and approve's ``O_EXCL`` on the claim name then
+    succeeds because that file never existed -- a proposal reported withdrawn is
+    sent to the dialog. One lock for both verbs means exactly one of them wins.
+
+    The claim file's content records that it was a withdrawal, and keeps the
+    original record under ``"proposal"`` (``null`` if it would not parse: an
+    unreadable proposal can still be withdrawn).
+
+    Returns ``False`` when it was already withdrawn. Raises ``ProposalError``
+    when the claim is a dispatch -- the proposal went to Gramps, and withdrawing
+    cannot undo a dialog or a write -- and ``ProposalNotFound`` when neither
+    file exists.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            body: str | None = handle.read()
+    except OSError:
+        body = None
+
+    if body is None:
+        if os.path.exists(claimed):
+            return _already_claimed(claimed, proposal_id)
+        raise ProposalNotFound(f"no document proposal called {proposal_id!r}")
+
+    try:
+        original = json.loads(body)
+    except ValueError:
+        original = None
+    record = {
+        "id": proposal_id,
+        "withdrawn": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "proposal": original if isinstance(original, dict) else None,
+    }
+
+    try:
+        descriptor = os.open(claimed, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return _already_claimed(claimed, proposal_id)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, ensure_ascii=False, indent=2)
+
+    # ⚠️ As in ``claim_document``: the original goes only AFTER the claim exists.
+    with suppress(OSError):
+        os.unlink(path)
+    return True
+
+
+def _already_claimed(claimed: str, proposal_id: str) -> bool:
+    """``False`` if the existing claim is a withdrawal; otherwise refuse by name."""
+    if withdrawn(claimed):
+        return False
+    raise ProposalError(
+        f"document proposal {proposal_id!r} was already sent to Gramps, and withdrawing "
+        "it cannot undo a dialog or a write. document_status says what happened."
+    )
 
 
 def store_directory(tree_dir: str) -> str:
