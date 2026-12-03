@@ -1019,3 +1019,105 @@ def test_r2_1_a_custom_type_spelt_none_is_kept_because_its_value_is_not_none() -
     record = _read_family(_family_of(FakeRef("hc1", father_relation=FakeRelation("None", 7))))
 
     assert section(record, "children").matches[0].detail["father_relation"] == "None"
+
+
+# ---------------------------------------------------------------------------
+# BR-2 (plan C2, OQ-8): name_details, the exact forms an edit compares against,
+# in a SEPARATE list so every existing answer is unchanged.
+# ---------------------------------------------------------------------------
+
+
+def _edit_shaped_person(*, private_alternate: bool = False) -> FakePerson:
+    from tests.fixtures.edits import FakeName as EditName
+
+    return FakePerson(
+        "hp",
+        "I0001",
+        primary=EditName("Tamsin", ("Ashenmoor",), "Birth Name"),  # type: ignore[arg-type]
+        alternates=[
+            EditName("Tamsin", ("Hollowell",), "Married Name"),  # type: ignore[list-item]
+            EditName("Tam", ("Hidden",), "Also Known As", private=private_alternate),  # type: ignore[list-item]
+            EditName("Tamsin", ("van", "Dorn"), "Also Known As"),  # type: ignore[list-item]
+        ],
+    )
+
+
+def test_br2_name_details_give_each_public_names_exact_parts(tree: FakeTree) -> None:
+    tree.add(_edit_shaped_person())
+
+    details = section(accessor.read_record("I0001"), "name_details")
+
+    assert [match.detail for match in details.matches] == [
+        dict(
+            given="Tamsin",
+            surname="Ashenmoor",
+            single_surname=True,
+            type_key="Birth Name",
+            primary=True,
+        ),
+        dict(
+            given="Tamsin",
+            surname="Hollowell",
+            single_surname=True,
+            type_key="Married Name",
+            primary=False,
+        ),
+        dict(
+            given="Tam",
+            surname="Hidden",
+            single_surname=True,
+            type_key="Also Known As",
+            primary=False,
+        ),
+        dict(
+            given="Tamsin",
+            surname="van Dorn",
+            single_surname=False,
+            type_key="Also Known As",
+            primary=False,
+        ),
+    ]
+
+
+def test_br2_a_private_name_is_left_out_of_name_details_and_not_counted(tree: FakeTree) -> None:
+    tree.add(_edit_shaped_person(private_alternate=True))
+
+    details = section(accessor.read_record("I0001"), "name_details")
+
+    assert [match.detail["given"] for match in details.matches] == ["Tamsin", "Tamsin", "Tamsin"]
+    assert details.matched == 3
+
+
+def test_br2_the_existing_names_rows_are_unchanged_beside_it(tree: FakeTree) -> None:
+    tree.add(
+        FakePerson(
+            "hp",
+            "I0001",
+            alternates=[FakeName("Tamsin", "Ashenmore", kind="Also Known As")],
+        )
+    )
+
+    record = accessor.read_record("I0001")
+
+    names = section(record, "names")
+    assert [match.detail for match in names.matches] == [
+        {"type": "Birth Name", "primary": True},
+        {"type": "Also Known As", "primary": False},
+    ]
+    assert [name for name, _found in record.sections] == [
+        "names",
+        "events",
+        "families",
+        "name_details",
+    ]
+
+
+def test_br2_name_details_reach_the_wire(tmp_path: Path) -> None:
+    database = FakeTree(_edit_shaped_person())
+    with running_host(tmp_path, FakeDbState(db=database)) as (host, loop):
+        answer = ask(host, loop, route=record_route("I0001"))
+
+    assert answer.status == 200
+    rows = answer.body["name_details"]["results"]
+    assert rows[1]["given"] == "Tamsin" and rows[1]["type_key"] == "Married Name"
+    assert answer.body["names"]["results"][0]["type"] == "Birth Name"
