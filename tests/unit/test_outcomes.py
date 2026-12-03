@@ -409,3 +409,33 @@ def test_two_completed_journals_merge_their_ids() -> None:
     answer = outcomes.decide(ID, journals=journals, ended=None, live=None, store=None)
     assert answer["state"] == outcomes.WRITTEN
     assert answer["created"] == {"people": ["I9001", "I9002"]}
+
+
+# ---------------------------------------------------------------------------
+# M3 W3 at the rule -- withdrawn is a store fact, checked last
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("journal", "ended", "live"), list(itertools.product(JOURNALS, ENDED, LIVE))
+)
+def test_W3_withdrawn_is_outranked_by_everything_that_vouches_for_a_dispatch(
+    journal: str, ended: str, live: str | None
+) -> None:
+    """⛔ A withdrawal never reads as having undone a dialog or a write.
+
+    ``store="withdrawn"`` must answer exactly what ``store="pending"`` answers
+    whenever a journal, an ended record or a live entry decides, and
+    ``withdrawn`` only where the pending store would have been the answer.
+    ``STORE`` and its count above are left alone: extending ``STORE`` would
+    send withdrawn through that test's ``else: PENDING`` branch.
+    """
+    common = dict(journals=JOURNALS[journal], ended=ENDED[ended], live=live)
+    as_pending = outcomes.decide(ID, store=outcomes.PENDING, **common)  # type: ignore[arg-type]
+    as_withdrawn = outcomes.decide(ID, store=outcomes.WITHDRAWN, **common)  # type: ignore[arg-type]
+
+    if as_pending["state"] == outcomes.PENDING:
+        assert as_withdrawn == {"proposal_id": ID, "state": outcomes.WITHDRAWN}
+    else:
+        assert as_withdrawn == as_pending
+    assert outcomes.WITHDRAWN not in outcomes.ENDED_STATES
