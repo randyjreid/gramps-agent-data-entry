@@ -10,10 +10,12 @@
 >   `preview`/`apply` CLI commands.
 >   [R9](rulings/R9-retire-the-note-flow.md) ruled it and the retirement has
 >   shipped. The authoritative tool list is `TOOL_NAMES` in
->   `src/gramps_live_api_mcp/server.py`: **eighteen** — fifteen live reads,
->   `propose_document`/`approve_document`, and `document_status`.
+>   `src/gramps_live_api_mcp/server.py`: **twenty** — fifteen live reads,
+>   `propose_document`/`approve_document`, `document_status`, `withdraw_document`
+>   and `pending_documents`.
 > * **"three MCP tools"** — see above. It was three, then nineteen, then sixteen,
->   then seventeen, and it is now eighteen; the count was never the invariant.
+>   then seventeen, then eighteen, and it is now twenty; the count was never the
+>   invariant.
 > * **"the copy"** — a write no longer targets a copy only. `R4` permits the live
 >   tree, blessed by hand; see
 >   [`rulings/R4-graduation-to-the-live-tree.md`](rulings/R4-graduation-to-the-live-tree.md).

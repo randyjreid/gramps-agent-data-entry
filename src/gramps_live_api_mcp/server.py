@@ -1,4 +1,4 @@
-"""The live reads and the document write path, and nothing else on the wire.
+"""The live reads, the document write path and its proposal store, and nothing else on the wire.
 
 ⚠️ **Two things an agent may not do, and they are the whole design.**
 

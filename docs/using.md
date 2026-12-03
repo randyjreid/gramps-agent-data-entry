@@ -290,6 +290,11 @@ citation, written as one transaction.
 3. The agent calls **`approve_document`** with that id. **A dialog appears in Gramps.**
 4. **You read it and say yes or no.** That dialog is the approval — there is no second confirmation
    and no console step.
+5. **A draft you drop is withdrawn, not left waiting.** The agent calls **`pending_documents`** to
+   list proposals nobody has approved, and **`withdraw_document`** on any you no longer want. A
+   withdrawn proposal can never be approved, and `document_status` reads *withdrawn*. It works with
+   Gramps closed; a proposal already sent to Gramps is refused, because withdrawing cannot undo a
+   dialog or a write.
 
 > ⚠️ **The answer the agent gets is "accepted", not "written" — and not even "shown".** The host
 > **schedules** the dialog and replies immediately (`service._document` calls `schedule(show)` and
