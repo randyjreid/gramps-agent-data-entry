@@ -871,6 +871,19 @@ def _name_digest(name: typing.Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _shown_surname(fields: tuple[str, str | None, str]) -> str:
+    """The surname ``read_record``'s ``name_details`` shows, from an already-gated tuple.
+
+    ⭐ **ONE value for two jobs**: what the agent is told to copy, and what an
+    alternate name is compared against (C2 PR 1, Codex r1). The single surname
+    when there is one component (or none), else every component as written.
+    ⛔ Reads no part of a name itself: ``fields`` is ``_name_fields``' answer.
+    The writer's ``_shown_surname_of`` is its twin, bound by test.
+    """
+    _given, single, written = fields
+    return single if single is not None else written
+
+
 def _name_parts(name: typing.Any, fields: tuple[str, str | None, str]) -> str:
     """Every part of a PUBLIC name as the tree holds it, for the removal line.
 
@@ -992,17 +1005,28 @@ def _edit_state(
     # ⚠️ Iterated straight off the getter, the shape the privacy-container
     # ratchet can see. The index counts every alternate, private ones included,
     # because it is the position in the list the writer changes.
+    #
+    # ⭐ **An alternate name's surname is compared against what ``name_details``
+    # shows** (``_shown_surname``), so a name copied from ``read_record`` matches
+    # (C2 PR 1, Codex r1). A removal matches that value only; an addition is
+    # refused as a duplicate under it OR the as-written form, because a missed
+    # duplicate writes one and a false one fails closed.
     public: list[tuple[int, typing.Any, tuple[str, str | None, str]]] = []
+    duplicate = False
     index = -1
     for name in person.get_alternate_names() or []:
         index += 1
         fields = _name_fields(name)
         if fields is None:
             continue
-        if (fields[0], fields[1], _type_key_of(name)) == wanted:
+        kind = _type_key_of(name)
+        if (fields[0], _shown_surname(fields), kind) == wanted:
             public.append((index, name, fields))
+            duplicate = True
+        elif (fields[0], fields[2], kind) == wanted:
+            duplicate = True
     if field_name == document.ADD_NAME:
-        if public:
+        if duplicate:
             return state(
                 problem=(
                     f"add_alternate_name on {gramps_id}: that {edit['type']} name is already there"
@@ -1034,7 +1058,8 @@ def _edit_state(
             primary_fields = _name_fields(primary) if primary is not None else None
             if (
                 primary_fields is not None
-                and (primary_fields[0], primary_fields[1], _type_key_of(primary)) == wanted
+                and (primary_fields[0], _shown_surname(primary_fields), _type_key_of(primary))
+                == wanted
             ):
                 reason = "it matches only the primary name, which cannot be removed"
             else:
@@ -2345,7 +2370,7 @@ def _name_details_of(person: typing.Any) -> reads.Found:
         # density scores JSON-shaped "given"/"surname" pairs.
         detail: dict[str, str | int | bool | reads.Found] = dict(
             given=given,
-            surname=single if single is not None else written,
+            surname=_shown_surname(fields),
             single_surname=single is not None,
             type_key=_type_key_of(name),
             primary=is_primary,

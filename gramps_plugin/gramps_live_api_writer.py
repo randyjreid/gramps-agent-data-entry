@@ -481,8 +481,32 @@ def _name_digest(name):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _shown_surname_of(name):
+    """The surname ``read_record`` shows. The accessor's ``_shown_surname`` twin.
+
+    The single surname when there is one component (or none), else every
+    component as written: prefix, surname, connector, joined by single spaces.
+    ⭐ Compared for ALTERNATE names (C2 PR 1, Codex r1); a ``surname`` edit on
+    the primary name keeps ``_surname_of``.
+    """
+    single = _surname_of(name)
+    if single is not None:
+        return single
+    return " ".join(
+        piece
+        for surname in name.get_surname_list() or []
+        for piece in (
+            str(getattr(surname, "get_prefix", lambda: "")() or ""),
+            str(surname.get_surname() or ""),
+            str(getattr(surname, "get_connector", lambda: "")() or ""),
+        )
+        if piece
+    )
+
+
 def _triple(name):
-    return (_given_of(name), _surname_of(name), _type_key_of(name))
+    """An ALTERNATE name as a removal names it: given, shown surname, type key."""
+    return (_given_of(name), _shown_surname_of(name), _type_key_of(name))
 
 
 def _wanted(edit):
@@ -642,7 +666,7 @@ def _apply_edits(database, trans, edits, handles, kinds, name_class, surname_cla
                     "id": edit.get("id"),
                     "gramps_id": gramps_id,
                     "field": REMOVE_NAME,
-                    "before": _shown(_given_of(gone), _surname_of(gone) or "", _type_key_of(gone)),
+                    "before": _shown(_given_of(gone), _shown_surname_of(gone), _type_key_of(gone)),
                     "after": "",
                     "restore": {"index": index, "name": _state_of(gone)},
                 }

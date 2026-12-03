@@ -561,3 +561,61 @@ def test_the_writers_edit_fields_are_the_packages() -> None:
 def test_surname_fixture_is_primary_by_default() -> None:
     """Gramps' own ``Surname()`` defaults ``primary`` to True (probe); the fake agrees."""
     assert FakeSurname().primary is True
+
+
+# ---------------------------------------------------------------------------
+# Codex r1: multi-part alternate surnames in the writer, and the digest binding
+# ---------------------------------------------------------------------------
+
+
+def _multi_part(log: Log) -> FakeName:
+    return FakeName("Tamsin", ("van", "Dorn"), "Also Known As", log=log, label="alternate Tamsin")
+
+
+def test_r1_a_multi_part_removal_removes_exactly_that_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = Log()
+    keep, gone = alternate(log, "Quilla", "Elm"), _multi_part(log)
+    tree = FakeTree(person(log, keep, gone), log=log)
+    edit = remove_edit(gone, surname=WRITER._shown_surname_of(gone))
+    assert edit["surname"] == "van Dorn"
+    befores = WRITER.edit_befores(DbState(tree), dict(edits=[edit]))
+    assert befores[0]["before"]["index"] == 1
+    write(monkeypatch, log, tree, dict(edits=[edit]))
+    assert tree.get_person_from_gramps_id("I7001").alternate_names == [keep]
+
+
+def test_r1_the_digest_still_binds_a_multi_part_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = Log()
+    gone = _multi_part(log)
+    edit = remove_edit(gone, surname=WRITER._shown_surname_of(gone))
+    # A part OUTSIDE the triple, so only the digest can catch it.
+    gone.suffix = "Jr"
+    assert WRITER._triple(gone) == WRITER._wanted(edit)
+    tree = FakeTree(person(log, gone), log=log)
+    with pytest.raises(WRITER.StaleEdit):
+        WRITER.edit_befores(DbState(tree), dict(edits=[edit]))
+    with pytest.raises(WRITER.StaleEdit):
+        write(monkeypatch, log, tree, dict(edits=[edit]))
+    assert log.calls == []
+
+
+def _prefixed() -> FakeName:
+    name = FakeName("Tamsin", ("Dorn",), "Also Known As")
+    name.surname_list[0].prefix = "van"
+    return name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        FakeName("Tamsin", ("van", "Dorn"), "Also Known As"),
+        _prefixed(),
+        FakeName("Tamsin", (), "Also Known As"),
+        FakeName("Tamsin", ("Dorn",), "Also Known As"),
+    ],
+    ids=["multi-part", "prefixed", "no-surname", "single"],
+)
+def test_r1_the_shown_surname_agrees_between_accessor_and_writer(name: FakeName) -> None:
+    fields = accessor._name_fields(name)
+    assert fields is not None
+    assert WRITER._shown_surname_of(name) == accessor._shown_surname(fields)

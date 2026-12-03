@@ -439,3 +439,66 @@ def test_e7_find_people_finds_a_person_by_an_added_alternate_name(
     finally:
         accessor.forget()
     assert [match.gramps_id for match in found.matches] == ["I7001"]
+
+
+# ---------------------------------------------------------------------------
+# Codex r1: an alternate name's surname is compared against what name_details
+# shows, so a multi-part or prefixed surname copied from read_record matches.
+# ---------------------------------------------------------------------------
+
+
+def _shown(person: FakePerson, index: int) -> str:
+    """The surname ``read_record``'s ``name_details`` shows for one alternate name."""
+    details = accessor._name_details_of(person)
+    return str(details.matches[index + 1].detail["surname"])
+
+
+def test_r1_a_multi_part_surname_copied_from_read_record_matches_for_removal() -> None:
+    name = FakeName("Tamsin", ("van", "Dorn"), "Also Known As")
+    person = who(name)
+    shown = _shown(person, 0)
+    assert shown == "van Dorn"
+    (state,) = resolve(
+        Tree(person), remove_edit(given="Tamsin", surname=shown, type="Also Known As")
+    ).edits
+    assert state.problem is None and state.index == 0
+    assert state.matched == accessor._name_digest(name)
+
+
+def test_r1_adding_the_same_multi_part_name_is_refused_as_a_duplicate() -> None:
+    person = who(FakeName("Tamsin", ("van", "Dorn"), "Also Known As"))
+    ((local, reason),) = resolve(
+        Tree(person), add_edit(given="Tamsin", surname="van Dorn", type="Also Known As")
+    ).unappliable
+    assert local == "x3" and "already there" in reason
+
+
+def test_r1_a_prefixed_single_surname_matches_by_its_shown_value() -> None:
+    name = FakeName("Tamsin", ("Dorn",), "Also Known As")
+    name.surname_list[0].prefix = "van"
+    person = who(name)
+    assert _shown(person, 0) == "Dorn"
+    (state,) = resolve(
+        Tree(person), remove_edit(given="Tamsin", surname="Dorn", type="Also Known As")
+    ).edits
+    assert state.problem is None and state.index == 0
+
+
+def test_r1_adding_a_prefixed_surname_as_one_word_is_refused_as_a_duplicate() -> None:
+    """The broader duplicate check: the as-written form counts too."""
+    name = FakeName("Tamsin", ("Dorn",), "Also Known As")
+    name.surname_list[0].prefix = "van"
+    ((_local, reason),) = resolve(
+        Tree(who(name)), add_edit(given="Tamsin", surname="van Dorn", type="Also Known As")
+    ).unappliable
+    assert "already there" in reason
+
+
+def test_r1_removal_does_not_match_by_the_second_spelling() -> None:
+    """Removal stays exact to the shown value: ``van Dorn`` is not ``Dorn``."""
+    name = FakeName("Tamsin", ("Dorn",), "Also Known As")
+    name.surname_list[0].prefix = "van"
+    (state,) = resolve(
+        Tree(who(name)), remove_edit(given="Tamsin", surname="van Dorn", type="Also Known As")
+    ).edits
+    assert state.problem is not None and "no alternate name" in state.problem
