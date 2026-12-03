@@ -173,7 +173,10 @@ def _body() -> dict[str, Any]:
             _node("p2", given="Charlieby", surname="Deltawick", gender="male"),
             _node("p3", given="Echofield", surname="Foxtrotmere", gender="unknown"),
         ],
-        places=[_node("l1", title="Golfshire")],
+        places=[
+            _node("l1", title="Golfshire", type="county", parent="l0"),
+            _node("l0", title="Mikemoor"),
+        ],
         events=[
             _node(
                 "e1",

@@ -32,6 +32,7 @@ from typing import Any
 
 from gramps_live_api.core import render_guard
 from gramps_live_api.core._note_types import ACCEPTED_NOTE_TYPES
+from gramps_live_api.core._place_types import ACCEPTED_PLACE_TYPES
 from gramps_live_api.host import paths
 
 NOTE_TYPES: frozenset[str] = ACCEPTED_NOTE_TYPES
@@ -55,6 +56,16 @@ Both halves are gone: ``core/schema.py`` is deleted, so there is no second name
 for this set, and this module now also imports ``core.render_guard``, which is
 code. The dependency is stated as it is rather than left reading as a constraint
 this module is still keeping.
+"""
+
+PLACE_TYPES: frozenset[str] = ACCEPTED_PLACE_TYPES
+"""⛔ What a NEW place's ``type`` may be. **The frozen table itself, never a copy.**
+
+Derived from the installed Gramps' own ``PlaceType``: every row of ``_DATAMAP``
+less ``CUSTOM`` and ``UNKNOWN``, which is the list Gramps offers wherever a
+place's type is edited. An unknown word is refused by name, as for note types,
+rather than becoming a custom type nobody was told about. ⚠️ **No default:** a
+place with no ``type`` is written exactly as before this key existed, untyped.
 """
 
 DEFAULT_NOTE_TYPE = "transcript"
@@ -517,7 +528,7 @@ def _sequence(body: dict[str, Any], key: str) -> tuple[dict[str, Any], ...]:
 
 NODE_KEYS = {
     "people": {"id", "given", "surname", "gender"},
-    "places": {"id", "title"},
+    "places": {"id", "title", "type", "parent"},
     "events": {"id", "type", "date", "place", "people", "family", "role", "description"},
     "source": {"id", "title", "author", "pubinfo"},
     "citations": {"id", "source", "page", "attach_to"},
@@ -612,6 +623,39 @@ def note_type_of(note: dict[str, Any], where: str = "a note") -> str:
             f"hand afterwards. 'notes' accepts a 'type' of: "
             + ", ".join(sorted(NOTE_TYPES))
             + f". Leaving it out writes a {DEFAULT_NOTE_TYPE}."
+        )
+    return wanted
+
+
+def place_type_of(place: dict[str, Any], where: str = "a place") -> str | None:
+    """⛔ The type this NEW place will be written with, ``None`` for none, or a refusal.
+
+    ⭐ **One function, used by the parser and by every render site**, in the
+    ``note_type_of`` shape, so what the approval names and what the writer
+    writes cannot be two answers.
+
+    ⚠️ **Absence is the only "none", never falsiness.** ``type: []`` and
+    ``type: 0`` are a chosen value, not an omitted one, and are refused. Unlike a
+    note there is no default type: an absent ``type`` writes no type, which is
+    what every place this route wrote before the key existed.
+
+    ⚠️ An ATTACHED place's ``type`` is not asked about here: it is dropped and
+    shown as dropped, like every other descriptive field of an existing record.
+    """
+    if "type" not in place:
+        return None
+    wanted = place["type"]
+    if not isinstance(wanted, str):
+        raise GraphInvalid(
+            f"{where} carries a 'type' of {type(wanted).__name__}, and a place type "
+            "must be a string. Leave 'type' out to write the place with no type."
+        )
+    if wanted not in PLACE_TYPES:
+        raise GraphInvalid(
+            f"{where} asks for the place type {wanted!r}, which is not one Gramps "
+            "offers. 'places' accepts a 'type' of: "
+            + ", ".join(sorted(PLACE_TYPES))
+            + ". Leave it out to write the place with no type."
         )
     return wanted
 
@@ -1055,6 +1099,62 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
                     + f" -- Gramps gives a {target_kind} nowhere to hold one, so the "
                     "approval dialog would show an attachment that is never written."
                 )
+    # ⛔ **A place's ``parent`` is ONE local id naming a place, on a NEW place.**
+    #
+    # The writer gives a new place one ``PlaceRef`` to its parent, creating the
+    # parent first when it is new too. An ATTACHED place is never modified, so it
+    # cannot gain a parent: refused rather than dropped, for the reason ``source``
+    # on an attached citation is -- a dropped field leaves the caller believing it
+    # can express the thing.
+    new_place_parent: dict[str, str] = {}
+    for place in places:
+        named = place.get("id")
+        if place.get("gramps_id"):
+            if "parent" in place:
+                raise GraphInvalid(
+                    f"place {named!r} names an existing place by gramps_id and also "
+                    "names a 'parent'. A place already in the tree keeps where it "
+                    "sits -- drop 'parent', or leave gramps_id out to create a new "
+                    "place inside that parent."
+                )
+            continue
+        place_type_of(place, f"place {named!r}")
+        if "parent" not in place:
+            continue
+        parent = place["parent"]
+        # ⛔ **The SHAPE first, the way ``place_type_of`` checks a ``type``.**
+        # ``check`` treats ``None`` as absent and returns, so ``parent: null``
+        # parsed, both previews rendered "inside None", and the writer refused
+        # the document inside the transaction -- after the owner approved it.
+        if not isinstance(parent, str) or not parent.strip():
+            raise GraphInvalid(
+                f"place {named!r}'s 'parent' is {parent!r}, which is not in this graph "
+                "as a place id. A 'parent' is ONE local id naming a place. Leave "
+                "'parent' out to create the place with no enclosing place."
+            )
+        check(f"place {named!r}'s parent", parent, must_be="place")
+        if parent == named:
+            raise GraphInvalid(
+                f"place {named!r} names itself as its own 'parent'. A place sits "
+                "inside a different place."
+            )
+        new_place_parent[str(named)] = str(parent)
+    # ⛔ **No cycle among new places.** The writer creates a parent before its
+    # child, which has no order to follow around a loop. Only NEW places can be in
+    # one: an attached place may not carry a ``parent`` at all (refused above).
+    for start in new_place_parent:
+        walked = [start]
+        here = new_place_parent.get(start)
+        while here is not None:
+            if here in walked:
+                loop = walked[walked.index(here) :] + [here]
+                raise GraphInvalid(
+                    "these places name each other as 'parent' in a loop: "
+                    + " -> ".join(repr(one) for one in loop)
+                    + ". A place cannot sit inside itself, however many steps away."
+                )
+            walked.append(here)
+            here = new_place_parent.get(here)
     for family in families:
         for parent in family.get("parents") or []:
             check(f"family {family.get('id')!r}'s parent", parent, must_be="person")
@@ -1371,6 +1471,27 @@ def _event_line(event: dict[str, Any], named: Any, date_unreadable: bool = False
     # ⛔ Appended after the join, not as another comma-separated bit: a
     # description is prose and reads as a trailing clause, not as another field.
     return f"{line} -- {described}" if described else line
+
+
+def _place_where(place: dict[str, Any], name_of: Any) -> str:
+    """``  [<type>]  inside <parent>`` for a NEW place, each part only when given.
+
+    ⭐ **One copy, used by both previews**, so the dialog and the caller's preview
+    cannot describe a new place's type or enclosing place differently. The type
+    comes from ``place_type_of``, the function the parser validated it with, and
+    the parent is named by the caller's own ``name_of``: the tree's display in the
+    approval dialog, never a looked-up name in the caller's preview.
+
+    ⚠️ **Empty for a place with neither key**, so such a place renders exactly as
+    it did before either key existed.
+    """
+    out = ""
+    kind = place_type_of(place)
+    if kind is not None:
+        out += f"  [{kind}]"
+    if "parent" in place:
+        out += "  inside " + name_of(place["parent"])
+    return out
 
 
 def preview(graph: Graph, resolution: Resolution | None = None) -> str:
@@ -1785,7 +1906,12 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             out.extend(attached_to(person.get("id"), "      "))
             out.append("")
         for place in creating_places:
-            out.append("  Place   " + str(place.get("title") or "?"))
+            # ⛔ **The type and the enclosing place are written, so they are shown.**
+            # The parent is named the way every other target is: from the tree
+            # when it exists there, from the graph when it is being created.
+            out.append(
+                "  Place   " + str(place.get("title") or "?") + _place_where(place, named_node)
+            )
             out.extend(attached_to(place.get("id"), "      "))
         for family in creating_families:
             parents = " + ".join(named_node(x) for x in (family.get("parents") or []))
@@ -2054,7 +2180,10 @@ def caller_preview(graph: Graph) -> str:
         for entry in creating_people:
             out.append(f"  person  {_named(entry)}")
         for entry in creating_places:
-            out.append(f"  place   {entry.get('title') or '?'}")
+            out.append(
+                f"  place   {entry.get('title') or '?'}"
+                + _place_where(entry, lambda local: _caller_place_name(graph, local))
+            )
         if creating_source:
             out.append(f"  source  {creating_source.get('title') or 'Untitled'}")
         out.append("")
@@ -2100,6 +2229,22 @@ def caller_preview(graph: Graph) -> str:
             "its recorded parents are not changed)"
         )
     return "\n".join(out).rstrip()
+
+
+def _caller_place_name(graph: Graph, local: Any) -> str:
+    """A parent place as the CALLER's preview names it: by Gramps ID, or by title.
+
+    ⛔ **No name it looked up**, the rule this preview is built on: an existing
+    parent is named by the ``gramps_id`` the graph carries, and the dialog shows
+    what that id is. A new parent is named by the title the graph gives it.
+    """
+    for place in graph.places:
+        if place.get("id") != local:
+            continue
+        if place.get("gramps_id"):
+            return str(place["gramps_id"])
+        return str(place.get("title") or "?")
+    return str(local)
 
 
 CREATABLE = ("people", "events", "places", "families", "citations", "notes", "sources")

@@ -312,6 +312,97 @@ def _note_types_or_refuse(graph, note_type_class):
         _note_type_name(spec)
 
 
+ACCEPTED_PLACE_TYPES = (
+    "borough",
+    "building",
+    "city",
+    "country",
+    "county",
+    "department",
+    "district",
+    "farm",
+    "hamlet",
+    "locality",
+    "municipality",
+    "neighborhood",
+    "number",
+    "parish",
+    "province",
+    "region",
+    "state",
+    "street",
+    "town",
+    "village",
+)
+"""⛔ The place types this writer will write. **A MEMBERSHIP TUPLE, not a filter.**
+
+A copy of the package's ``ACCEPTED_PLACE_TYPES``, for the reason
+``ACCEPTED_NOTE_TYPES`` is one: this file may not import the package. A copy a
+test binds to its source is not an unchecked duplicate, and
+``tests/unit/test_place_hierarchy.py`` is the check. Membership in a bounded set,
+never ``getattr`` plus refusals, for the reasons recorded on the note-type copy.
+"""
+
+
+def _place_type_name(spec):
+    """The type one NEW place asks for, ``None`` for none, or a refusal.
+
+    ⚠️ **Absence is the only "none", never falsiness**, as for notes: ``type: []``
+    and ``type: 0`` are refused. ``in`` over a TUPLE so an unhashable value is
+    refused with a message rather than raising ``TypeError``.
+    """
+    if "type" not in spec:
+        return None
+    wanted = spec.get("type")
+    if wanted not in ACCEPTED_PLACE_TYPES:
+        raise ValueError(
+            f"a place asks for the place type {wanted!r}, which is not one this tool "
+            f"writes. Nothing has been written. The place types it writes are: "
+            + ", ".join(ACCEPTED_PLACE_TYPES)
+        )
+    return wanted
+
+
+def _resolved_place_type(spec, place_type_class):
+    """⚠️ ``getattr`` on the attribute NAME, never a pinned integer."""
+    return place_type_class(getattr(place_type_class, _place_type_name(spec).upper()))
+
+
+def _place_types_or_refuse(graph, place_type_class):
+    """⛔ Refuse the WHOLE document before anything is written, or say nothing.
+
+    The note-type check's twin, for the same failure: a later Gramps renaming a
+    built-in place type would leave a name the package validates and ``getattr``
+    finds nothing for, **after the owner approved the document**. So the
+    vocabulary is checked against the RUNNING class before the transaction opens.
+
+    ⚠️ **Scoped to documents that create a typed place**: a document that types
+    no place needs no place type, and refusing it would refuse a write that would
+    have worked.
+    """
+    specs = [
+        spec for spec in graph.get("places") or [] if not spec.get("gramps_id") and "type" in spec
+    ]
+    if not specs:
+        return
+    drifted = [
+        name
+        for name in ACCEPTED_PLACE_TYPES
+        if not isinstance(getattr(place_type_class, name.upper(), None), int)
+        or isinstance(getattr(place_type_class, name.upper(), None), bool)
+    ]
+    if drifted:
+        raise ValueError(
+            "this Gramps no longer declares the place types this tool was built "
+            "against: "
+            + ", ".join(drifted)
+            + ". Nothing has been written, and the whole document was refused rather "
+            "than half of it."
+        )
+    for spec in specs:
+        _place_type_name(spec)
+
+
 _BY_GRAMPS_ID = {
     "person": "get_person_from_gramps_id",
     "place": "get_place_from_gramps_id",
@@ -417,6 +508,19 @@ def write(dbstate, graph):
     # every note's own requested type. See ``_note_types_or_refuse``.
     _note_types_or_refuse(graph, NoteType)
 
+    # ⛔ **Only a NEW place carrying ``type`` or ``parent`` needs Gramps'
+    # ``PlaceType`` or ``PlaceRef``**, so they are imported only then, and a graph
+    # whose places carry neither key is written by exactly the calls it always
+    # was. Checked BEFORE the transaction opens, like the note types.
+    place_specs = list(graph.get("places") or [])
+    PlaceRef = PlaceType = None
+    if any(
+        not spec.get("gramps_id") and ("type" in spec or "parent" in spec) for spec in place_specs
+    ):
+        from gramps.gen.lib import PlaceRef, PlaceType
+
+        _place_types_or_refuse(graph, PlaceType)
+
     with DbTxn(("Document: " + str(title))[:80], database) as trans:
         # --- the source ------------------------------------------------------
         source_handle = None
@@ -438,22 +542,64 @@ def write(dbstate, graph):
             kinds[source_spec["id"]] = "source"
 
         # --- places ----------------------------------------------------------
-        for spec in graph.get("places") or []:
+        # ⛔ **A parent is created before its child**, whatever order the graph
+        # lists them in: a child's ``PlaceRef`` needs its parent's handle. A
+        # graph with no ``parent`` anywhere is walked in its own order, exactly
+        # as before.
+        places_by_local = {spec.get("id"): spec for spec in place_specs}
+        placing = set()
+
+        def place_handle(spec):
+            local = spec["id"]
+            if kinds.get(local) == "place":
+                return handles[local]
+            # ⛔ **The revisit guard.** ``parse`` refuses a cycle among new
+            # places; this is the writer's own line, because the writer is
+            # reachable with a graph the package did not validate.
+            if local in placing:
+                raise ValueError(
+                    f"place {local!r} is reached again while its parents are being "
+                    "created, so its 'parent' entries form a loop. Nothing has been "
+                    "written."
+                )
             existing = _existing(database, "place", spec)
             if existing is not None:
-                handles[spec["id"]] = existing
-                kinds[spec["id"]] = "place"
+                handles[local] = existing
+                kinds[local] = "place"
                 attached["places"].append(str(spec.get("gramps_id")))
-                continue
+                return existing
+            placing.add(local)
+            parent_handle = None
+            if "parent" in spec:
+                parent_spec = places_by_local.get(spec["parent"])
+                if parent_spec is None:
+                    raise ValueError(
+                        f"place {local!r} names {spec['parent']!r} as its parent, which "
+                        "is not a place in this graph. Nothing has been written."
+                    )
+                parent_handle = place_handle(parent_spec)
             place = Place()
             place.set_title(str(spec.get("title") or ""))
             place_name = PlaceName()
             place_name.set_value(str(spec.get("title") or ""))
             place.set_name(place_name)
+            if "type" in spec:
+                place.set_type(_resolved_place_type(spec, PlaceType))
+            if parent_handle is not None:
+                # ⭐ ONE ``PlaceRef``, carrying only the parent's handle. A date
+                # range on it is out of scope.
+                enclosed_by = PlaceRef()
+                enclosed_by.set_reference_handle(parent_handle)
+                place.add_placeref(enclosed_by)
             handle = database.add_place(place, trans)
             note_created("places", handle, "get_place_from_handle")
-            handles[spec["id"]] = handle
-            kinds[spec["id"]] = "place"
+            handles[local] = handle
+            kinds[local] = "place"
+            placing.discard(local)
+            return handle
+
+        for spec in place_specs:
+            place_handle(spec)
 
         # --- people ----------------------------------------------------------
         for spec in graph.get("people") or []:
