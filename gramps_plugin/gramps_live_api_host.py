@@ -25,6 +25,7 @@ observable from the other. The stdlib used here is deliberately ancient -- ``os`
 nothing else would catch a call that arrived after the floor.
 """
 
+import contextlib
 import dataclasses
 import os
 import sys
@@ -52,8 +53,12 @@ below returned the fallback -- so every backup would have landed in a directory
 called ``tree``. A test asserting the POSITIVE case caught it; one asserting only
 the fallback would have passed."""
 
-_IN_FLIGHT = {"present": False}
-"""Whether an approval is already on screen. ⛔ One at a time.
+_IN_FLIGHT = {"present": False, "id": None}
+"""Whether an approval is already on screen, and which proposal. ⛔ One at a time.
+
+⭐ **The id is held so a refusal can tell a RETRY from a second proposal.** The
+same proposal dispatched again -- a lost 202 retried -- is refused and records
+nothing, so the dialog the owner is reading keeps reading ``shown``.
 
 ⚠️ **This is a bound on a class, not a fix for an instance.** Four review rounds
 found four different consequences of two approvals interleaving; see ``_present``
@@ -124,14 +129,21 @@ def start_host(dbstate, schedule, uistate=None):
     host = service.start_and_report(
         schedule=schedule,
         environ=os.environ,
-        present=lambda graph: _present(dbstate, uistate, graph),
+        present=lambda graph, proposal_id=None: _present(
+            dbstate, uistate, graph, proposal_id=proposal_id
+        ),
     )
     _RUNNING["host"] = host
     return host
 
 
-def _present(dbstate, uistate, graph):
+def _present(dbstate, uistate, graph, proposal_id=None):
     """Show what would be written, and write it if the owner says so.
+
+    ⭐ **``proposal_id`` is only for the record of how it ended** (G1). Every
+    exit below records one, so ``document_status`` can answer without asking
+    the owner. With no id nothing is recorded, and nothing else changes: the
+    recorder never raises and never decides anything.
 
     ⚠️ **Runs on the GTK main thread, inside a ``GLib.idle_add`` callback**, and
     ``confirm`` spins a nested main loop there. ``spike/dialogprobe.py`` measured
@@ -171,8 +183,9 @@ def _present(dbstate, uistate, graph):
     #
     # ⛔ Refused rather than queued, and no dialog: a second modal stacked on the
     # one the owner is reading is worse than the refusal it announces. The route
-    # answers 202 before any of this and reports no outcome anyway, so the log is
-    # where a refusal belongs.
+    # answers 202 before any of this, so the refusal goes to the log, and to the
+    # ended record ``document_status`` reads (G1).
+    record = _outcome_recorder(proposal_id, note)
     if _IN_FLIGHT["present"]:
         note(
             "ERROR",
@@ -180,9 +193,15 @@ def _present(dbstate, uistate, graph):
             "Finish or cancel that dialog before proposing again. Nothing was "
             "written for this one.",
         )
+        # ⛔ The SAME proposal, dispatched again, records nothing and ends
+        # nothing: the dialog on screen is that proposal, and it is still shown.
+        if proposal_id is None or proposal_id != _IN_FLIGHT["id"]:
+            record("refused", "in-flight")
+            record.end()
         return False
 
     _IN_FLIGHT["present"] = True
+    _IN_FLIGHT["id"] = proposal_id
     try:
         import gramps_live_api_writer as writer
 
@@ -204,6 +223,8 @@ def _present(dbstate, uistate, graph):
         refusal = resolution.refusal()
         if refusal is not None:
             note("ERROR", "document: refusing: " + refusal)
+            # ⭐ The same text the route already sends the agent for this refusal.
+            record("refused", "target-refused", detail=refusal)
             writer.tell(uistate, "Nothing was written", refusal)
             return
 
@@ -236,6 +257,7 @@ def _present(dbstate, uistate, graph):
         outcome = accessor.blessing()
         if not outcome.blessed:
             note("ERROR", "document: refused before backup: " + outcome.message)
+            record("refused", "not-blessed", detail=outcome.message)
             writer.tell(uistate, "Nothing was written", outcome.message)
             return
 
@@ -274,6 +296,7 @@ def _present(dbstate, uistate, graph):
             # "the backup failed" would already have spent his attention on a
             # decision that could not be honoured.
             note("ERROR", "document: REFUSED TO ARM -- " + taken.message)
+            record("refused", "no-backup")
             # ⛔ Discard here too. A refusal is a pre-write exit like any other,
             # and a partially-successful backup -- copied, but with a directory
             # entry that could not be flushed -- has a path on disk that would
@@ -306,10 +329,15 @@ def _present(dbstate, uistate, graph):
             totals,
             note,
             backed_up_tree=outcome.message,
+            record=record,
         )
 
     except Exception:
         note("ERROR", "document: the write failed: " + traceback.format_exc())
+        # ⭐ Nothing was attempted from here: ``_write_after_backup`` never raises,
+        # so an exception reaching this handler came before it. No traceback is
+        # recorded -- ``host.log`` stays the only place the detail is.
+        record("failed", "error")
         try:
             import gramps_live_api_writer as writer
 
@@ -322,6 +350,9 @@ def _present(dbstate, uistate, graph):
         # later proposal for the lifetime of the process, which is a worse
         # failure than the one it prevents.
         _IN_FLIGHT["present"] = False
+        _IN_FLIGHT["id"] = None
+        # ⛔ AFTER any ended record was written, so a reader never sees neither.
+        record.end()
 
 
 def _with_date_verdicts(resolution, parsed, writer, note):
@@ -432,20 +463,91 @@ def _tree_name(tree_dir):
         return "tree"
 
 
-def _record_intent(document, outcome, parsed, approved, taken, totals, note):
+class _Recorder:
+    """How one proposal ended, written where ``document_status`` reads it (G1).
+
+    ⛔ **Never raises and never decides.** Every call is wrapped, and nothing
+    this returns is read by the write path: a record that could veto the write
+    it describes would be a new, unreported write veto. Losing a record makes
+    the status *unknown*, never wrong.
+
+    ⭐ **With no proposal id it does nothing at all**, so every caller that
+    passes none -- every existing test among them -- behaves exactly as before.
+    """
+
+    def __init__(self, proposal_id, note):
+        self.proposal_id = proposal_id
+        self._note = note
+
+    def __call__(self, state, reason=None, **fields):
+        if self.proposal_id is None:
+            return
+        try:
+            from gramps_live_api.host import outcomes, paths
+
+            directory = os.path.join(str(paths.state_directory(os.environ)), outcomes.DIRECTORY)
+            if not outcomes.record_ended(directory, self.proposal_id, state, reason, **fields):
+                self._note("ERROR", "document: could not record how this proposal ended")
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._note("ERROR", "document: could not record how this proposal ended")
+
+    def shown(self):
+        """The dialog is about to open. ⛔ Immediately before ``writer.confirm``."""
+        if self.proposal_id is None:
+            return
+        try:
+            from gramps_live_api.host import outcomes
+
+            outcomes.mark_shown(self.proposal_id)
+        except Exception:
+            pass
+
+    def end(self):
+        """Remove the live entry. ⛔ Only after any ended record was written."""
+        if self.proposal_id is None:
+            return
+        try:
+            from gramps_live_api.host import outcomes
+
+            outcomes.end(self.proposal_id)
+        except Exception:
+            pass
+
+
+def _outcome_recorder(proposal_id, note):
+    """The recorder for ``proposal_id``, or one that records nothing for ``None``."""
+    return _Recorder(proposal_id, note)
+
+
+def _record_intent(
+    document, outcome, parsed, approved, taken, totals, note, proposal_id=None, record=None
+):
     """Write the backup mapping BEFORE the transaction. ``None`` means refuse.
 
     ⛔ **This is A4's durability**, and it is why it runs first: *the backup's age
     relative to the write is visible without archaeology* is only true if the
     link survives the write failing to be recorded.
+
+    ⭐ **It records its own refusal (E10)**, because only it knows the file name.
+    ``write_journal`` publishes the file BEFORE it learns whether the directory
+    flushed, so on ``FAILED`` an intent file exists for a write that is refused.
+    The ended record names that exact file as ``void_intent`` and the reader
+    ignores exactly it -- no other intent, so a second dispatch's possible write
+    is never hidden. On an exception nothing says whether a file was published,
+    so no ``void_intent`` is named and any leftover intent reads unknown.
     """
     import datetime
 
-    from gramps_live_api.host import paths
+    from gramps_live_api.host import outcomes, paths
 
+    if record is None:
+        record = _outcome_recorder(None, note)
     try:
         stamped = datetime.datetime.now(datetime.timezone.utc)
-        record = document.journal_record(
+        # ⚠️ Named ``intent`` and no longer ``record``: that name is now the
+        # outcome recorder, and the journal record is not it.
+        intent = document.journal_record(
             parsed,
             {},
             {},
@@ -456,27 +558,36 @@ def _record_intent(document, outcome, parsed, approved, taken, totals, note):
             backup_utc=taken.taken_utc,
             totals_before=totals,
         )
-        record["write_confirmed"] = False
+        intent["write_confirmed"] = False
+        if proposal_id is not None:
+            intent["proposal_id"] = proposal_id
         path, verdict = document.write_journal(
             outcome.message,
-            record,
+            intent,
             # ⛔ A collision-free suffix, the SAME bound the backup's filename
             # already uses. Two runs in one UTC second produced one stem, so a
             # completion could name an existing intent file -- and
             # ``write_journal`` opens with "w". **The already-fsynced backup
             # mapping was truncated after the database had committed.** Second
             # location, same defect: bound rather than patched.
-            stem=stamped.strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8] + "-document",
+            #
+            # ⭐ With a proposal id the stem carries it, so ``document_status``
+            # finds this file by name; without one it is the name it always was.
+            stem=outcomes.journal_stem(
+                stamped.strftime("%Y%m%dT%H%M%SZ"), uuid.uuid4().hex[:8], proposal_id
+            ),
         )
         # ⛔ The journal's OWN directory verdict, read for the same reason. An
         # earlier version called ``sync_directory`` and discarded the answer.
         if verdict == paths.FAILED:
             note("ERROR", "document: the journal's directory entry could not be flushed")
+            record("refused", "intent-not-recorded", void_intent=os.path.basename(path))
             return None
         note("INFO", "document: backup recorded before writing: " + path)
         return path
     except Exception:
         note("ERROR", "document: could not record the backup: " + traceback.format_exc())
+        record("refused", "intent-not-recorded")
         return None
 
 
@@ -540,7 +651,16 @@ def _prune_quietly(taken, note):
 
 
 def _write_after_backup(
-    dbstate, uistate, graph, parsed, resolution, taken, totals, note, backed_up_tree=None
+    dbstate,
+    uistate,
+    graph,
+    parsed,
+    resolution,
+    taken,
+    totals,
+    note,
+    backed_up_tree=None,
+    record=None,
 ):
     """Back on the MAIN THREAD, with the backup's verdict. Show, then write.
 
@@ -586,15 +706,20 @@ def _write_after_backup(
     # this same file, this same week. Bounded rather than patched: *committed or
     # discarded*, decided in one place, with no branch able to forget.
     write_attempted = False
+    # ⭐ The outcome recorder (G1). ⛔ It never raises and decides nothing; with
+    # no proposal id it records nothing at all.
+    if record is None:
+        record = _outcome_recorder(None, note)
 
     try:
         # ⛔ Inside the try, so even an import failure reaches the ``finally``.
         import gramps_live_api_writer as writer
 
-        from gramps_live_api.host import document, paths
+        from gramps_live_api.host import document, outcomes, paths
 
         if not taken.ok:
             note("ERROR", "document: REFUSED TO ARM -- " + taken.message)
+            record("refused", "no-backup")
             # ⛔ No discard call here -- ``write_attempted`` is False, so the
             # ``finally`` at the end of this function covers this branch
             # along with every other pre-write exit.
@@ -635,10 +760,16 @@ def _write_after_backup(
         # legible.
         outcome = _same_blessed_tree(backed_up_tree, note, writer, uistate)
         if outcome is None:
+            record("refused", "tree-changed")
             return False
 
-        if not writer.confirm(uistate, document.preview(parsed, resolution)):
+        # ⭐ Rendered BEFORE the live entry says ``shown``, so a preview that
+        # raises reads ``failed`` rather than a dialog that never opened.
+        shown_preview = document.preview(parsed, resolution)
+        record.shown()
+        if not writer.confirm(uistate, shown_preview):
             note("INFO", "document: the owner said no. Nothing was written.")
+            record("cancelled")
             # ⛔ DISCARD it, do not merely prune around it.
             #
             # ⚠️ **A cancelled preview's backup protects nothing** -- no write
@@ -664,6 +795,7 @@ def _write_after_backup(
         # about the interval inside it.
         outcome = _same_blessed_tree(backed_up_tree, note, writer, uistate)
         if outcome is None:
+            record("refused", "tree-changed")
             return False
 
         approved = document.preview(parsed, resolution)
@@ -681,8 +813,20 @@ def _write_after_backup(
         # backup and an approved preview, and says the write was not confirmed.
         # A record of a write that did not happen is recoverable by reading it;
         # a write with no record is not.
-        intent = _record_intent(document, outcome, parsed, approved, taken, totals, note)
+        intent = _record_intent(
+            document,
+            outcome,
+            parsed,
+            approved,
+            taken,
+            totals,
+            note,
+            proposal_id=record.proposal_id,
+            record=record,
+        )
         if intent is None:
+            # ⛔ No record here: ``_record_intent`` recorded E10 itself, because
+            # only it knows which file it published.
             writer.tell(
                 uistate,
                 "Nothing was written",
@@ -712,28 +856,43 @@ def _write_after_backup(
         # ⭐ The same file, completed with what the write actually did. The
         # mapping was already durable before the transaction; this adds the ids.
         journal = intent
+        # ⭐ The commit count decides *written* or *unchanged*, by the one rule in
+        # ``outcomes.state_for`` (G1). Read with ``get``: it decides nothing about
+        # the write, which has already happened.
+        commits = result.get("commits")
+        stem = os.path.basename(intent)[: -len(".json")]
+        # ⚠️ **"completed" means the completed record is on disk AND its directory
+        # entry flushed.** ``write_journal`` replaces the file BEFORE it learns the
+        # verdict, so on ``FAILED`` the completed record IS there and the reader
+        # takes its ids from it; only this flag says it may not survive (BQ-2).
+        journal_completed = False
         try:
             import datetime
 
             written_utc = datetime.datetime.now(datetime.timezone.utc)
+            completed = document.journal_record(
+                parsed,
+                result["created"],
+                result["attached"],
+                tree_dir=outcome.message,
+                written_utc=written_utc.isoformat(),
+                approved_preview=approved,
+                backup_path=taken.path or "",
+                backup_utc=taken.taken_utc,
+                totals_before=totals,
+            )
+            completed["commits"] = commits
+            if record.proposal_id is not None:
+                completed["proposal_id"] = record.proposal_id
             journal, completion_verdict = document.write_journal(
                 outcome.message,
-                document.journal_record(
-                    parsed,
-                    result["created"],
-                    result["attached"],
-                    tree_dir=outcome.message,
-                    written_utc=written_utc.isoformat(),
-                    approved_preview=approved,
-                    backup_path=taken.path or "",
-                    backup_utc=taken.taken_utc,
-                    totals_before=totals,
-                ),
+                completed,
                 # ⛔ The intent's OWN stem, reused. Recomputing one independently
                 # is what let a same-second completion truncate a different
                 # record -- the completion must finish the file it started.
-                stem=os.path.basename(intent)[: -len(".json")],
+                stem=stem,
             )
+            journal_completed = completion_verdict != paths.FAILED
             # ⛔ Read, not discarded -- the round-3 finding one line-fix away at
             # a second call site. ⚠️ It does NOT refuse: the write has already
             # committed, so refusing is not available and what is at risk is the
@@ -753,6 +912,20 @@ def _write_after_backup(
             # silent. ⭐ Unlike before, the backup mapping is ALREADY on disk --
             # what is lost here is the list of ids, not the recovery path.
             note("ERROR", "document: the journal was not completed: " + traceback.format_exc())
+
+        # ⭐ E12 to E14, one rule. Recorded BEFORE the owner is told, so a raise
+        # in ``tell`` cannot lose it. ``journal`` names the stem this record
+        # covers, so an intent left behind by a failed completion is covered by
+        # THIS record and no other (BQ-1). ``tree`` stays on disk only.
+        record(
+            outcomes.state_for(commits),
+            created=result["created"],
+            attached=result["attached"],
+            commits=commits,
+            journal_completed=journal_completed,
+            journal=stem,
+            tree=outcome.message,
+        )
 
         writer.tell(
             uistate,
@@ -774,6 +947,12 @@ def _write_after_backup(
         return False
     except Exception:
         note("ERROR", "document: the write failed: " + traceback.format_exc())
+        # ⛔ E11 or E15, decided by the same flag that decides the backup. Before
+        # the attempt nothing was written: ``failed``. After it the tree may have
+        # changed, and only the intent journal speaks -- nothing is recorded, so
+        # the reader says unknown rather than guessing.
+        if not write_attempted:
+            record("failed", "error")
         try:
             import gramps_live_api_writer as writer
 

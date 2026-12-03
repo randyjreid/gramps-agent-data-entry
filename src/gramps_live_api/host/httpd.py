@@ -42,7 +42,7 @@ from http import HTTPStatus
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
-from gramps_live_api.host import auth, document, log, mainthread, reads, status
+from gramps_live_api.host import auth, document, log, mainthread, outcomes, reads, status
 
 LOOPBACK = "127.0.0.1"
 """⛔ The only address this ever binds. The wildcard would put the owner's tree
@@ -85,9 +85,26 @@ DOCUMENT_ROUTE = "/document"
 It hands the graph to the GTK main thread and answers **202 immediately**. ⛔ It
 does NOT hold the connection while a human reads a dialog: ``Marshal`` has a
 five-second timeout, so waiting for an answer would 503 in the middle of the
-owner deciding. **The agent therefore learns no outcome**, which is the existing
-trust model rather than a limitation -- the owner finds out by looking at Gramps,
-which is open in front of him."""
+owner deciding. **This route therefore reports no outcome.** The agent learns it
+afterwards from ``document_status`` (G1; the owner accepted that at the plan
+gate as OQ-5) -- approval still happens only in the owner's dialog."""
+
+PROPOSAL_PARAMETER = "proposal"
+"""⭐ The proposal id rides in the QUERY, never the body: ``document.parse``
+refuses unknown top-level keys, and the graph is the stored record unchanged.
+Absent is allowed and records nothing. Present, it must be the shape
+``core.proposals`` mints, or the route answers 400 before reading the body."""
+
+PROGRESS_ROUTE = "/document/progress"
+"""Whether this running host is handling a proposal now. ⛔ Process memory only:
+no database, no main thread. A pre-G1 host answers 404, which means no entry."""
+
+VISIBLE_ROUTE = "/visible"
+"""⛔ The privacy check on the ids a write reported, and on the SAME tree only.
+
+The ids come from a journal on disk, and a record created then marked private,
+or since deleted, must not be listed. Anything but the same open, blessed tree
+answers 409 ``different-tree`` and the caller reports no ids at all."""
 
 MAX_BODY_BYTES = document.MAX_GRAPH_BYTES
 
@@ -128,6 +145,8 @@ TREE_READ_FAILED = "tree-read-failed"
 GRAPH_INVALID = "graph-invalid"
 TREE_NOT_BLESSED = "tree-not-blessed"
 BODY_TOO_LARGE = "body-too-large"
+PROPOSAL_ID_INVALID = "proposal-id-invalid"
+DIFFERENT_TREE = "different-tree"
 
 
 @dataclass(frozen=True)
@@ -159,14 +178,24 @@ class Context:
     """One live read of the open tree, marshalled. ⛔ Returns plain data, never
     a Gramps object -- the handler is on the HTTP thread."""
 
-    write_document: Callable[[dict[str, Any]], document.Blessing]
+    write_document: Callable[[dict[str, Any], str | None], document.Blessing]
     """Blessing check, then schedule the dialog. ⛔ Fire and forget.
+
+    The second argument is the proposal id, or ``None``; it is carried down to
+    the plugin only so the outcome can be recorded under it.
 
     Unlike ``snapshot`` and ``person`` this is **not** a ``Marshal.call`` all the
     way through: the blessing read is marshalled and waited for, because it is
     O(1) and the caller needs its answer; the dialog is merely *scheduled*, and
     nothing waits. That asymmetry is the whole reason this route can answer 202
     while a human takes as long as they like."""
+
+    progress: Callable[[str], str | None]
+    """The live entry for one proposal id. ⛔ Not marshalled: it reads process
+    memory, never the tree, so it answers even while a dialog holds the loop."""
+
+    visible: Callable[[str, dict[str, list[str]]], dict[str, list[str]] | None]
+    """Which ids the open tree still shows, or ``None`` if it is not that tree."""
 
 
 class HostServer(http.server.HTTPServer):
@@ -269,6 +298,16 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             self._read(target)
             return
 
+        if target.path == PROGRESS_ROUTE:
+            proposal_id = _requested_proposal(target.query)
+            if proposal_id is None:
+                self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": PROPOSAL_ID_INVALID})
+                return
+            self._respond(
+                HTTPStatus.OK, {"ok": True, "progress": self.context.progress(proposal_id)}
+            )
+            return
+
         self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": NO_SUCH_ROUTE})
 
     def _read(self, target: Any) -> None:
@@ -347,14 +386,33 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        route = urlsplit(self.path).path
+        target = urlsplit(self.path)
+        route = target.path
         if route == RESOLVE_ROUTE:
             self._resolve()
+            return
+
+        if route == VISIBLE_ROUTE:
+            self._visible()
             return
 
         if route != DOCUMENT_ROUTE:
             self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": NO_SUCH_ROUTE})
             return
+
+        # ⛔ The proposal id is checked FIRST, before the body is read: it is
+        # agent-derived text that becomes part of a filename further down.
+        proposal_id: str | None = None
+        if PROPOSAL_PARAMETER in parse_qs(target.query, keep_blank_values=True):
+            proposal_id = _requested_proposal(target.query)
+            if proposal_id is None:
+                # ⚠️ The body is DRAINED, never parsed, before answering. Measured
+                # on Windows: closing with the body unread aborts the client's
+                # connection (WinError 10053), so the caller saw "not answering"
+                # instead of this 400. Bounded by the same declared-length rule.
+                self._drain()
+                self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": PROPOSAL_ID_INVALID})
+                return
 
         body = self._body()
         if body is None:
@@ -370,7 +428,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
-            outcome = self.context.write_document(graph.as_dict())
+            outcome = self.context.write_document(graph.as_dict(), proposal_id)
         except mainthread.MainThreadTimeout:
             self._respond(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -449,6 +507,59 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 ],
             },
         )
+
+    def _visible(self) -> None:
+        """Which reported ids the open tree still shows. ⛔ Same tree, or 409 and none.
+
+        ⚠️ The request names the journal's tree, and that path travels only
+        between the MCP server and this host over loopback; it is never echoed.
+        """
+        body = self._body()
+        if body is None:
+            return
+        try:
+            request = json.loads(body.decode("utf-8") or "{}")
+            tree = request.get("tree")
+            asked = request.get("ids")
+            if not isinstance(tree, str) or not tree or not isinstance(asked, dict):
+                raise ValueError("tree and ids are required")
+            ids = {
+                str(kind): [str(each) for each in values]
+                for kind, values in asked.items()
+                if isinstance(values, list)
+            }
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            self._respond(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": GRAPH_INVALID, "detail": "expected tree and ids"},
+            )
+            return
+        try:
+            shown = self.context.visible(tree, ids)
+        except mainthread.MainThreadTimeout:
+            self._respond(
+                HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": MAIN_THREAD_TIMEOUT}
+            )
+            return
+        except Exception as failure:
+            self.context.note(log.ERROR, f"{VISIBLE_ROUTE} failed: {failure!r}")
+            self._respond(
+                HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": TREE_READ_FAILED}
+            )
+            return
+        if shown is None:
+            self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": DIFFERENT_TREE})
+            return
+        self._respond(HTTPStatus.OK, {"ok": True, "ids": shown})
+
+    def _drain(self) -> None:
+        """Read and discard a body no larger than ``MAX_BODY_BYTES``. Never answers."""
+        try:
+            declared = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if 0 < declared <= MAX_BODY_BYTES:
+            self.rfile.read(declared)
 
     def _body(self) -> bytes | None:
         """The request body, or answer for the two ways reading it fails."""
@@ -619,6 +730,18 @@ def _requested_id(query: str) -> str:
     """
     values = parse_qs(query).get(GRAMPS_ID_PARAMETER, [])
     return values[0] if values else ""
+
+
+def _requested_proposal(query: str) -> str | None:
+    """The ``proposal`` id, or ``None`` if it is absent or not the minted shape.
+
+    ⛔ Checked by SHAPE through ``outcomes.valid``, the rule ``core.proposals``
+    applies to its own ids. A repeated parameter takes the first value.
+    """
+    values = parse_qs(query, keep_blank_values=True).get(PROPOSAL_PARAMETER, [])
+    if not values or not outcomes.valid(values[0]):
+        return None
+    return values[0]
 
 
 def build(context: Context, *, port: int = EPHEMERAL_PORT) -> HostServer:

@@ -840,6 +840,22 @@ def write(dbstate, graph):
             for target, kind in _attachment_targets(handles, kinds, spec.get("attach_to")):
                 _attach(database, trans, target, kind, "note", note_handle)
 
+        # ⭐ How many commits this transaction holds, read as the LAST statement
+        # inside the block, before it commits. Gramps 6.0.8's ``DbTxn.add`` runs
+        # on every commit and ``__len__`` is "the number of commits associated
+        # with the Transaction", so a document the tree already held entirely --
+        # an existing family given a child it already has -- counts 0. That is
+        # what lets the status say *unchanged* rather than *written* (G1).
+        #
+        # ⛔ **It may not raise.** A raise here is INSIDE the transaction, so it
+        # would abort a write that has done all its work -- a status count
+        # changing whether the tree is written. A count that cannot be read is
+        # ``None``, which the status reads as *unknown*, never as *unchanged*.
+        try:
+            commits = len(trans)
+        except Exception:
+            commits = None
+
     # ⛔ No summary is computed here, and that is not an omission.
     #
     # ⚠️ Summarising meant importing the package, and a plugin file that reaches
@@ -854,7 +870,7 @@ def write(dbstate, graph):
     #
     # So the caller summarises. It already imports ``document``, it is already
     # host code, and it never touches the database.
-    return {"created": created, "attached": attached}
+    return {"created": created, "attached": attached, "commits": commits}
 
 
 _COMMIT = {

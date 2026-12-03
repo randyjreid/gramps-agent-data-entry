@@ -9,20 +9,20 @@ any of it — the rulings do that, and the README says how the thing works.
 
 ## What works today
 
-**Seventeen MCP tools**, in two groups. The set is asserted in the tests against what the server
+**Eighteen MCP tools**, in two groups. The set is asserted in the tests against what the server
 actually exposes, not against a comment.
 
 | Group | Count | The tools |
 | --- | --- | --- |
 | **Live reads of the open tree** | 15 | `find_people`, `find_place`, `find_source`, `find_citation`, `find_families`, `find_orphans`, `list_events`, `list_family_events`, `list_citations`, `list_associations`, `list_notes`, `tree_totals`, `tree_name`, `changed_since`, `read_record` |
-| **Propose and approve** | 2 | `propose_document`, `approve_document` |
+| **Propose, approve, and read the result** | 3 | `propose_document`, `approve_document`, `document_status` |
 
 ⛔ **It was nineteen in three groups until R9.** The third group held one tool, `list_people`, and it
 read a Gramps XML **export** rather than the open tree — the only stale data path in the product. It
 is retired with `propose_note` and `approve`; see *What was retired* below.
 
-⛔ **Neither of the two reports what the owner decided.** `approve_document` answers *shown*, not
-*written*.
+⛔ **`approve_document` still answers *shown*, not *written*.** `document_status` reads afterwards
+what was recorded, and answers *unknown* when nothing recorded vouches for an answer.
 
 **The document route.** An agent files a whole graph — people, families, events, places, a source,
 citations, notes — and gets back an id and a preview.
@@ -116,7 +116,7 @@ converging, every finding real, against a property that had no fixed point.
 | | What replaced it |
 | --- | --- |
 | **Unwritable by construction** — the live tree could not be a write target at all | R4's weaker guarantee: writes are permitted with a verified backup taken first. Recorded as a downgrade rather than presented as equally safe. |
-| **A three-tool MCP surface** | Seventeen: fifteen live reads and two propose-and-approve verbs. |
+| **A three-tool MCP surface** | Eighteen: fifteen live reads, two propose-and-approve verbs, and `document_status`. |
 | **The addon as unwritten** | `gramps_plugin/` is written and loads at Gramps startup. |
 | **Two handover documents** | Deleted on the owner's approval once the work they described had shipped; the README and this page carry what survived. |
 | **A "still holds" column in the rulings index** | Deleted. It was written from the rulings and never checked against the source, and was wrong four times in five review rounds. |

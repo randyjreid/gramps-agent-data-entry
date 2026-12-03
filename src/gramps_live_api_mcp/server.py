@@ -11,10 +11,12 @@
    the owner in a modal dialog **inside Gramps**, rendered from the stored record.
    The agent owns the transcript; it does not own that dialog.
 
-⭐ **And it may not LEARN what the dialog decided.** ``approve_document`` answers
-*shown*, not *written*: it returns as soon as the dialog is up, because holding a
-connection while a human reads would time out mid-decision. The only route from
-that dialog to the transcript is the owner saying what he saw.
+⭐ **It learns what the dialog decided only AFTERWARDS, and only by asking.**
+``approve_document`` answers *shown*, not *written*: it returns as soon as the
+dialog is scheduled, because holding a connection while a human reads would time
+out mid-decision. ``document_status`` reads what happened from what was recorded
+(G1, due-out M1; the owner accepted the agent learning the outcome at the plan
+gate, OQ-5). Approval itself still happens only in the dialog.
 
 Binding and approval are different questions and both are needed. Binding --
 *is the thing written the thing that was approved?* -- is answered by the graph
@@ -55,7 +57,7 @@ from mcp.server import MCPServer
 
 from gramps_live_api import config
 from gramps_live_api.core import apply, proposals
-from gramps_live_api.host import document, paths
+from gramps_live_api.host import document, outcomes, paths
 
 TOOL_NAMES = frozenset(
     {
@@ -76,16 +78,17 @@ TOOL_NAMES = frozenset(
         "tree_name",
         "changed_since",
         "read_record",
+        "document_status",
     }
 )
 """The whole surface, and the tests assert the server's own answer equals this.
 
-⚠️ **It has been three, then five, then sixteen, and it is now seventeen**, and the number was
-never the invariant. What criterion 1 is actually about survives the note flow's
-retirement unchanged: the surface is asserted against what the server exposes
-rather than against a comment, and
-⛔ **none of these tools reports what the owner decided.** ``approve_document``
-answers *shown*, not *written* -- the outcome is learned by looking at Gramps."""
+⚠️ **It has been three, then five, then sixteen, then seventeen, and it is now
+eighteen**, and the number was never the invariant. What criterion 1 is actually
+about survives the note flow's retirement unchanged: the surface is asserted
+against what the server exposes rather than against a comment.
+⛔ **``approve_document`` still answers *shown*, not *written*.** What the owner
+decided is read afterwards, by ``document_status``, from what was recorded."""
 
 SERVER_NAME = "gramps-live-api"
 
@@ -401,7 +404,20 @@ APPROVE_DOCUMENT_DESCRIPTION = (
     "Put a proposed document in front of the owner in Gramps. Loads the stored "
     "proposal -- nothing you pass here reaches the dialog except which proposal "
     "to show. Returns as soon as the dialog is up; it does NOT report what the "
-    "owner decided. Gramps must be open. Ask the owner to look at Gramps."
+    "owner decided. document_status reports it afterwards. Gramps must be open. "
+    "Ask the owner to look at Gramps."
+)
+
+DOCUMENT_STATUS_DESCRIPTION = (
+    "What happened to one proposal, by proposal_id, without asking the owner. "
+    "Call it after approve_document; it never waits. state: pending (stored, not "
+    "sent); dispatched (Gramps has it, dialog not yet open); shown (dialog open); "
+    "written, with the Gramps IDs created and attached; unchanged (approved, but "
+    "the tree already held everything); cancelled; refused (reason says why); "
+    "failed (an error before writing, nothing written); unknown (nothing recorded "
+    "says how it ended, e.g. Gramps closed or is still finishing: check the tree "
+    "before proposing again). IDs are listed only while Gramps has the same tree "
+    "open, and a record since marked private or removed is not listed."
 )
 
 
@@ -499,9 +515,11 @@ class Tools:
         renamed back.
 
         ⚠️ **The answer is "shown", not an outcome.** The host returns 202 the
-        moment the dialog is up, because holding an HTTP connection while a human
-        reads would time out mid-decision. **What the owner does with the dialog
-        is between him and Gramps**, and he learns the result by looking at it.
+        moment the dialog is scheduled, because holding an HTTP connection while a
+        human reads would time out mid-decision. **What the owner does with the
+        dialog is between him and Gramps**; ``document_status`` reads afterwards
+        what was recorded. The id travels in the query string only so the host
+        can record that outcome under it -- the body is the stored graph, as ever.
         """
         settings = config.load(self._environ)
         if settings.copy_path is None:
@@ -548,7 +566,8 @@ class Tools:
             raise
 
         request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/document",
+            f"http://127.0.0.1:{port}/document?"
+            + urllib.parse.urlencode({"proposal": proposal_id}),
             data=json.dumps(graph).encode("utf-8"),
             method="POST",
             headers={
@@ -578,6 +597,128 @@ class Tools:
             return {"shown": False, "status": status}
 
         return {"shown": bool(answer.get("shown")), "status": status}
+
+    def document_status(self, proposal_id: str) -> dict[str, object]:
+        """What happened to one proposal, from what vouches for it. ⛔ Never waits.
+
+        ⭐ **Three sources, each used only for what it can vouch for** -- the
+        intent journal in the tree, the running host's memory, and the ended
+        record in the host's state directory -- and the store for a proposal
+        never sent. ``outcomes.decide`` is the rule; this gathers its inputs.
+
+        ⛔ **IDs pass the privacy check or are not returned.** Written and
+        unchanged ids go through the host's ``/visible``, on the SAME tree the
+        journal names; with no host, a different tree, or any failure, they
+        are ``None``. There is no path that returns an unchecked id.
+        """
+        if not outcomes.valid(proposal_id):
+            raise proposals.ProposalNotFound(
+                f"{proposal_id!r} is not the name of a document proposal"
+            )
+        settings = config.load(self._environ)
+        if settings.copy_path is None:
+            raise config.ConfigError("no copy is configured")
+        copy = apply.authorise(settings.copy_path)
+
+        live = self._progress(proposal_id)
+        ended = outcomes.read_ended(
+            str(paths.state_directory(self._environ) / outcomes.DIRECTORY), proposal_id
+        )
+        trees = [copy.tree_dir]
+        if ended is not None and isinstance(ended.get("tree"), str):
+            trees.append(str(ended["tree"]))
+        journals = outcomes.find_journals(trees, proposal_id, document.UNDO_DIRECTORY)
+
+        directory = os.path.join(proposals.store_directory(copy.tree_dir), "documents")
+        store: str | None = None
+        # ⛔ The CLAIM first. ``claim_document`` creates it before it unlinks the
+        # original and suppresses that unlink's failure, so both can exist, and a
+        # claimed proposal is never "pending": ``approve_document`` refuses it.
+        if os.path.exists(os.path.join(directory, proposal_id + ".claimed.json")):
+            store = "claimed"
+        elif os.path.exists(os.path.join(directory, proposal_id + ".json")):
+            store = outcomes.PENDING
+
+        answer = outcomes.decide(
+            proposal_id, journals=journals, ended=ended, live=live, store=store
+        )
+        written_in = answer.pop("trees", None)
+        if answer["state"] not in (outcomes.WRITTEN, outcomes.UNCHANGED):
+            answer["created"] = None
+            answer["attached"] = None
+            return answer
+        created = answer.get("created") or {}
+        attached = answer.get("attached") or {}
+        shown = self._visible(written_in if isinstance(written_in, list) else [], created, attached)
+        if shown is None:
+            answer["created"] = None
+            answer["attached"] = None
+        else:
+            answer["created"], answer["attached"] = shown
+        return answer
+
+    def _progress(self, proposal_id: str) -> str | None:
+        """The running host's live entry, or ``None``.
+
+        ⚠️ **Every failure is "no entry"**: Gramps closed, the port file gone, a
+        pre-G1 host answering 404. None of those is evidence of progress, and
+        the reader then falls through to what is recorded.
+        """
+        try:
+            answer = self._host("/document/progress", proposal=proposal_id)
+        except (ToolRefusal, ValueError):
+            return None
+        progress = answer.get("progress")
+        if progress in (outcomes.DISPATCHED, outcomes.SHOWN):
+            return str(progress)
+        return None
+
+    def _visible(
+        self,
+        trees: list[str],
+        created: dict[str, list[str]],
+        attached: dict[str, list[str]],
+    ) -> tuple[dict[str, list[str]], dict[str, list[str]]] | None:
+        """``created`` and ``attached`` with every id the open tree may not show dropped.
+
+        ⛔ ``None`` -- not the lists -- when the check cannot be made for every
+        tree the ids came from. A partly checked answer is an unchecked one.
+        """
+        wanted: dict[str, list[str]] = {}
+        for ids in (created, attached):
+            for collection, values in ids.items():
+                kind = outcomes.COLLECTION_KINDS.get(collection)
+                if kind is None:
+                    return None
+                bucket = wanted.setdefault(kind, [])
+                bucket.extend(value for value in values if value not in bucket)
+        if not any(wanted.values()):
+            return {}, {}
+        if not trees:
+            return None
+        allowed: dict[str, set[str]] = {}
+        for tree in trees:
+            try:
+                answer = self._post("/visible", {"tree": tree, "ids": wanted})
+            except (ToolRefusal, ValueError):
+                return None
+            reply = answer.get("ids")
+            if answer.get("ok") is not True or not isinstance(reply, dict):
+                return None
+            for kind, values in reply.items():
+                if isinstance(values, list):
+                    allowed.setdefault(str(kind), set()).update(str(v) for v in values)
+
+        def keep(ids: dict[str, list[str]]) -> dict[str, list[str]]:
+            kept: dict[str, list[str]] = {}
+            for collection, values in ids.items():
+                kind = outcomes.COLLECTION_KINDS[collection]
+                shown = [v for v in values if v in allowed.get(kind, set())]
+                if shown:
+                    kept[collection] = shown
+            return kept
+
+        return keep(created), keep(attached)
 
     # -- the live reads, served by the host from the OPEN tree -------------
 
@@ -785,6 +926,10 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="approve_document", description=APPROVE_DOCUMENT_DESCRIPTION)
     def approve_document(proposal_id: str) -> dict[str, object]:
         return tools.approve_document(proposal_id)
+
+    @server.tool(name="document_status", description=DOCUMENT_STATUS_DESCRIPTION)
+    def document_status(proposal_id: str) -> dict[str, object]:
+        return tools.document_status(proposal_id)
 
     @server.prompt(
         name=GETTING_STARTED_PROMPT,

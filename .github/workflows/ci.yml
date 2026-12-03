@@ -217,6 +217,7 @@ jobs:
               "tests.unit.test_mcp_server",
               "tests.unit.test_tool_descriptions_fit",
               "tests.unit.test_mcp_seam",
+              "tests.unit.test_document_status",
           )
 
           # A test case is this module's under EITHER shape, and both are

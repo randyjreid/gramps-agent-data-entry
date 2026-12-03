@@ -10,10 +10,10 @@
 >   `preview`/`apply` CLI commands.
 >   [R9](rulings/R9-retire-the-note-flow.md) ruled it and the retirement has
 >   shipped. The authoritative tool list is `TOOL_NAMES` in
->   `src/gramps_live_api_mcp/server.py`: **seventeen** — fifteen live reads and
->   `propose_document`/`approve_document`.
+>   `src/gramps_live_api_mcp/server.py`: **eighteen** — fifteen live reads,
+>   `propose_document`/`approve_document`, and `document_status`.
 > * **"three MCP tools"** — see above. It was three, then nineteen, then sixteen,
->   and it is now seventeen; the count was never the invariant.
+>   then seventeen, and it is now eighteen; the count was never the invariant.
 > * **"the copy"** — a write no longer targets a copy only. `R4` permits the live
 >   tree, blessed by hand; see
 >   [`rulings/R4-graduation-to-the-live-tree.md`](rulings/R4-graduation-to-the-live-tree.md).
@@ -312,6 +312,9 @@ residual: **the doctor tells you, and nothing stops you.**
 ---
 
 ## ⭐ What the agent can and cannot know
+
+> ⚠️ **2026-12-02: this section describes the retired note flow's `approve`.** On the document
+> route, `document_status` (G1) reports afterwards what was recorded; see `docs/using.md`.
 
 **It cannot learn the outcome. At all.** Not written, not declined, not failed, not unverified.
 `approve` opens the window and returns; there is no token in the reply, no second tool to ask, and no
