@@ -30,6 +30,7 @@ The walking lives in the accessor; the bounding lives here.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -84,6 +85,59 @@ class AmbiguousId(UnknownKind):
     """
 
 
+class InvalidParameter(ReadRefused):
+    """A read was given a parameter value outside what it accepts.
+
+    ⚠️ **Refused, not clamped**, the same rule as an unknown ``kind``: an
+    answer to a nearby question the caller did not ask is a wrong answer that
+    looks like a right one.
+    """
+
+
+GENERATIONS_DEFAULT = 3
+"""How many generations above the person ``ancestors`` lists when none is named.
+
+Three generations are Ahnentafel numbers 1 to 15, so the default answer is never
+cut by ``RESULT_CAP``."""
+
+GENERATIONS_MAX = 5
+"""The most generations ``ancestors`` will walk: numbers 1 to 63.
+
+⚠️ **It bounds the walk, not the answer.** The answer is still capped at
+``RESULT_CAP`` rows; deeper or wider means calling again on an ancestor."""
+
+ANCESTOR_SCAN_BUDGET = 5000
+"""How many steps one ``ancestors`` walk may take choosing parent families.
+
+A step is one parent-family handle examined or one ``ChildRef`` inspected.
+Gramps bounds neither list, so this is what bounds one main-thread callback on a
+pathological tree. When it runs out the walk stops expanding, keeps the rows it
+has, and answers ``cut_short``. An ordinary tree takes well under 2,000."""
+
+_GENERATIONS = re.compile(r"[0-9]+")
+"""ASCII digits only: ``str.isdigit`` accepts digits that ``int()`` then refuses."""
+
+
+def generations_from(text: Any) -> int:
+    """The ``generations`` parameter as an int in 1..``GENERATIONS_MAX``, or refuse.
+
+    Empty means the default. ⛔ Anything else that is not ASCII digits in range
+    is refused with ``InvalidParameter``, never clamped.
+    """
+    raw = "" if text is None else str(text)
+    if raw == "":
+        return GENERATIONS_DEFAULT
+    # The length check keeps a thousand-digit string away from ``int()``.
+    if _GENERATIONS.fullmatch(raw) and len(raw) <= 3:
+        value = int(raw)
+        if 1 <= value <= GENERATIONS_MAX:
+            return value
+    raise InvalidParameter(
+        f"generations must be a whole number from 1 to {GENERATIONS_MAX}, "
+        f"or empty for {GENERATIONS_DEFAULT}; {raw!r} is not one."
+    )
+
+
 class TargetIsPrivate(ReadRefused):
     """The record carries Gramps' own ``priv`` flag, so it cannot be a target.
 
@@ -99,7 +153,7 @@ class Match:
 
     gramps_id: str
     display: str
-    detail: dict[str, str | bool | Found] = field(default_factory=dict)
+    detail: dict[str, str | int | bool | Found] = field(default_factory=dict)
     """⛔ **Plain JSON values or a nested ``Found``, never a Gramps object.**
 
     ``httpd._respond`` hands the answer straight to ``json.dumps``, and Gramps'
@@ -150,7 +204,7 @@ class Record:
     kind: str = ""
     gramps_id: str = ""
     display: str = ""
-    detail: dict[str, str | bool] = field(default_factory=dict)
+    detail: dict[str, str | int | bool] = field(default_factory=dict)
     sections: tuple[tuple[str, Found], ...] = ()
 
 

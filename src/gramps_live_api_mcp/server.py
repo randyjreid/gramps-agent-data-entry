@@ -58,7 +58,7 @@ from mcp.server import MCPServer
 
 from gramps_live_api import config
 from gramps_live_api.core import apply, proposals
-from gramps_live_api.host import document, outcomes, paths
+from gramps_live_api.host import document, outcomes, paths, reads
 
 TOOL_NAMES = frozenset(
     {
@@ -79,6 +79,7 @@ TOOL_NAMES = frozenset(
         "tree_name",
         "changed_since",
         "read_record",
+        "ancestors",
         "document_status",
         "withdraw_document",
         "pending_documents",
@@ -87,9 +88,9 @@ TOOL_NAMES = frozenset(
 """The whole surface, and the tests assert the server's own answer equals this.
 
 ⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
-and it is now twenty**, and the number was never the invariant. What criterion 1 is actually
-about survives the note flow's retirement unchanged: the surface is asserted
-against what the server exposes rather than against a comment.
+then twenty, and it is now twenty-one**, and the number was never the invariant.
+What criterion 1 is actually about survives the note flow's retirement
+unchanged: the surface is asserted against what the server exposes rather than against a comment.
 ⛔ **``approve_document`` still answers *shown*, not *written*.** What the owner
 decided is read afterwards, by ``document_status``, from what was recorded."""
 
@@ -351,16 +352,45 @@ READ_RECORD_DESCRIPTION = (
     "One record by its Gramps ID. A person: their names (primary and alternate, "
     "with type), each of their events with their role, the event's citations and "
     "the people and families on it, and their families. An event: type, date, "
-    "place, description, its participants with role, and its citations. Any "
-    "other ID (family, place, source, citation, note): that it exists, its kind, "
-    "and how the tree shows it. Private names, events, citations, participants "
-    "and families are left out of these lists and not counted. Not returned: a "
+    "place, description, its participants with role, and its citations. A "
+    "family: its father and mother, and its children, each child with their "
+    "relationship to the father and to the mother (Birth, Adopted, Stepchild and "
+    "so on, as the tree records it). Any other ID (place, source, citation, "
+    "note): that it exists, its kind, and how the tree shows it. Private names, "
+    "events, citations, participants, families, parents and children are left "
+    "out of these lists and not counted. Not returned: a "
     "person's own citations, notes and associations; use list_citations, "
     "list_notes and list_associations. Use it to check an ID you were given or "
     "guessed before relying on it. kind is optional; pass it (person, family, "
     "event, place, source, citation or note) only if told the ID is held by two "
     "kinds. An ID not in the tree answers found false. A private record is "
     "refused by name. Every list is capped at 25 and says when it is."
+)
+
+ANCESTORS_DESCRIPTION = (
+    "A person's ancestors by Gramps ID, as one flat list in Ahnentafel order: the "
+    "person is 1, the father of n is 2n and the mother 2n+1. Each row: number, "
+    "generation, Gramps ID, name, birth and death (date and place; empty when not "
+    "recorded or private), and relation: how the child below is linked to this "
+    "parent (Birth, Adopted, Stepchild and so on) as the tree records it. Birth is "
+    "Gramps' default for a link nobody typed, so it is not proof of a biological "
+    "link. Each person's parents come from their first parent family, in the "
+    "tree's order, that is public and joined to them by a public child link: "
+    "parent_family names it, and other_parent_families lists any other such "
+    "families with their relation, so a birth and an adoptive family are both "
+    "visible; read_record a family to see its parents. A number with no row is a "
+    "parent not recorded, private, or in no such family; numbers are never "
+    "reused. An ancestor reached twice appears under each number, with repeat_of "
+    "naming the first and relation giving that link's own type; their own "
+    "ancestors are listed once, under the first. generations counts generations "
+    f"above the person: 1 is parents; default {reads.GENERATIONS_DEFAULT}, at most "
+    f"{reads.GENERATIONS_MAX}. more_generations says ancestors exist beyond that; "
+    "call again on an ancestor to go further (numbering restarts at 1). "
+    "cut_short true means the walk hit its scan limit and stopped early, so the "
+    "list is incomplete. Capped at 25 rows and says when it is. Private people, "
+    "families and links are left out and not counted, and nothing is listed "
+    "through a private person. A private person is refused by name; an ID not in "
+    "the tree answers found false."
 )
 
 PROPOSE_DOCUMENT_DESCRIPTION = """\
@@ -983,6 +1013,11 @@ class Tools:
     def read_record(self, gramps_id: str, kind: str = "") -> dict[str, object]:
         return self._host("/find/record", gramps_id=gramps_id, kind=kind)
 
+    def ancestors(
+        self, gramps_id: str, generations: int = reads.GENERATIONS_DEFAULT
+    ) -> dict[str, object]:
+        return self._host("/find/ancestors", gramps_id=gramps_id, generations=str(generations))
+
 
 def build_server(tools: Tools) -> MCPServer:
     """Every tool, registered. **Nothing decides anything here.**
@@ -1052,6 +1087,12 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="read_record", description=READ_RECORD_DESCRIPTION)
     def read_record(gramps_id: str, kind: str = "") -> dict[str, object]:
         return tools.read_record(gramps_id, kind)
+
+    @server.tool(name="ancestors", description=ANCESTORS_DESCRIPTION)
+    def ancestors(
+        gramps_id: str, generations: int = reads.GENERATIONS_DEFAULT
+    ) -> dict[str, object]:
+        return tools.ancestors(gramps_id, generations)
 
     @server.tool(name="propose_document", description=PROPOSE_DOCUMENT_DESCRIPTION)
     def propose_document(graph: dict[str, object]) -> dict[str, object]:

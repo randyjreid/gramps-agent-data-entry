@@ -122,6 +122,7 @@ READ_ROUTES = {
     "/find/orphans": ("orphans", ("kind",)),
     "/find/changed": ("changed", ("since", "kind")),
     "/find/record": ("record", ("gramps_id", "kind")),
+    "/find/ancestors": ("ancestors", ("gramps_id", "generations")),
 }
 """⭐ The live reads, and every one of them carries R3's precondition P2.
 
@@ -136,6 +137,7 @@ and the refusal is a 400 rather than an empty list, so a caller cannot mistake
 SEARCH_TERM_REQUIRED = "search-term-required"
 TARGET_IS_PRIVATE = "target-is-private"
 UNKNOWN_KIND = "unknown-kind"
+INVALID_PARAMETER = "invalid-parameter"
 
 ORIGIN_REJECTED = "origin-rejected"
 UNAUTHORISED = "unauthorised"
@@ -339,6 +341,14 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             self._respond(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "error": UNKNOWN_KIND, "detail": str(refusal)},
+            )
+            return
+        except reads.InvalidParameter as refusal:
+            # ⛔ 400, refused rather than clamped: an answer for a nearby value
+            # is an answer to a question nobody asked.
+            self._respond(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": INVALID_PARAMETER, "detail": str(refusal)},
             )
             return
         except reads.TargetIsPrivate as refusal:
