@@ -10,7 +10,8 @@ IDs. The fakes return OBJECTS from ``get_type``, ``get_role`` and
 ``get_date_object``, the way Gramps does, so a value that reaches the wire
 without being converted to text fails ``json.dumps`` here (G2-9).
 
-Criteria G2-1 to G2-9 and build notes R3-1 and R3-2 are named in each test.
+Criteria G2-1 to G2-9 and build notes R3-1 and R3-2 are named in each test, and
+so are the family-read criteria F1 to F4 and build note R2-1 (M4).
 """
 
 from __future__ import annotations
@@ -81,19 +82,47 @@ class FakeName:
         return FakeType(self.kind)
 
 
+class FakeRelation(FakeType):
+    """A ``ChildRefType``: an object that prints, carrying its integer ``value``.
+
+    Gramps' ``NONE`` is value 0 and prints as the (translated) word "None".
+    """
+
+    def __init__(self, text: str, value: int) -> None:
+        super().__init__(text)
+        self.value = value
+
+
 @dataclass
 class FakeRef:
-    """An ``EventRef`` or ``ChildRef``: a handle, a role, and its own ``priv``."""
+    """An ``EventRef`` or ``ChildRef``: a handle, a role, and its own ``priv``.
+
+    As a ``ChildRef`` it also carries ``frel`` and ``mrel``; a plain string is
+    handed back as a ``FakeType`` object, the way Gramps hands back a
+    ``ChildRefType``.
+    """
 
     ref: str
     role: str | None = "Primary"
     private: bool = False
+    father_relation: str | FakeType | None = "Birth"
+    mother_relation: str | FakeType | None = "Birth"
 
     def get_privacy(self) -> bool:
         return self.private
 
     def get_role(self) -> FakeType | None:
         return None if self.role is None else FakeType(self.role)
+
+    def get_father_relation(self) -> FakeType | None:
+        return _as_type(self.father_relation)
+
+    def get_mother_relation(self) -> FakeType | None:
+        return _as_type(self.mother_relation)
+
+
+def _as_type(value: str | FakeType | None) -> FakeType | None:
+    return FakeType(value) if isinstance(value, str) else value
 
 
 @dataclass
@@ -119,6 +148,8 @@ class FakePerson(FakeRecord):
     events: list[FakeRef] = field(default_factory=list)
     families: list[str] = field(default_factory=list)
     parent_families: list[str] = field(default_factory=list)
+    birth: FakeRef | None = None
+    death: FakeRef | None = None
 
     def get_primary_name(self) -> FakeName:
         return self.primary
@@ -126,8 +157,11 @@ class FakePerson(FakeRecord):
     def get_alternate_names(self) -> list[FakeName]:
         return list(self.alternates)
 
-    def get_birth_ref(self) -> None:
-        return None
+    def get_birth_ref(self) -> FakeRef | None:
+        return self.birth
+
+    def get_death_ref(self) -> FakeRef | None:
+        return self.death
 
     def get_event_ref_list(self) -> list[FakeRef]:
         return list(self.events)
@@ -852,3 +886,136 @@ def test_a_closed_tree_answers_not_found() -> None:
     accessor.forget()
 
     assert accessor.read_record("I0001") == reads.Record(found=False)
+
+
+# ---------------------------------------------------------------------------
+# M4, F1 to F4 and build note R2-1: a family read lists its members
+# ---------------------------------------------------------------------------
+
+
+def _family_of(*children: FakeRef, father: str = "hpa", mother: str = "hma") -> FakeTree:
+    return FakeTree(
+        FakePerson("hpa", "I0201", primary=FakeName("Corwin", "Ashenmoor")),
+        FakePerson("hma", "I0202", primary=FakeName("Isolde", "Brackwater")),
+        FakePerson("hc1", "I0203", primary=FakeName("Wren", "Ashenmoor")),
+        FakePerson("hc2", "I0204", primary=FakeName("Fenn", "Ashenmoor")),
+        FakeFamily("hf", "F0201", father=father, mother=mother, children=list(children)),
+    )
+
+
+def _read_family(database: FakeTree) -> reads.Record:
+    accessor.bind(FakeDbState(db=database))
+    try:
+        return accessor.read_record("F0201")
+    finally:
+        accessor.forget()
+
+
+def test_f1_a_family_lists_its_parents_and_children_with_each_link_type() -> None:
+    record = _read_family(
+        _family_of(
+            FakeRef("hc1", father_relation="Birth", mother_relation="Birth"),
+            FakeRef("hc2", father_relation="Birth", mother_relation="Adopted"),
+        )
+    )
+
+    assert record.kind == "family"
+    parents = section(record, "parents")
+    assert ids(parents) == ["I0201", "I0202"]
+    assert [m.detail["role"] for m in parents.matches] == ["father", "mother"]
+    children = section(record, "children")
+    assert ids(children) == ["I0203", "I0204"]
+    assert children.matches[0].detail == {"father_relation": "Birth", "mother_relation": "Birth"}
+    assert children.matches[1].detail == {
+        "father_relation": "Birth",
+        "mother_relation": "Adopted",
+    }
+
+
+def test_f1_the_same_person_in_both_slots_gives_two_rows() -> None:
+    parents = section(_read_family(_family_of(father="hpa", mother="hpa")), "parents")
+
+    assert ids(parents) == ["I0201", "I0201"]
+    assert [m.detail["role"] for m in parents.matches] == ["father", "mother"]
+
+
+def test_f1_a_missing_parent_has_no_row() -> None:
+    parents = section(_read_family(_family_of(father="")), "parents")
+
+    assert ids(parents) == ["I0202"] and parents.matched == 1
+
+
+def test_f2_a_private_father_is_left_out_and_not_counted() -> None:
+    database = _family_of(FakeRef("hc1"))
+    database.by_kind["person"][0].private = True
+
+    parents = section(_read_family(database), "parents")
+
+    assert ids(parents) == ["I0202"] and parents.matched == 1
+
+
+def test_f2_a_private_child_is_left_out_and_not_counted() -> None:
+    database = _family_of(FakeRef("hc1"), FakeRef("hc2"))
+    database.by_kind["person"][3].private = True
+
+    children = section(_read_family(database), "children")
+
+    assert ids(children) == ["I0203"] and children.matched == 1
+
+
+def test_f2_a_public_child_joined_by_a_private_child_ref_is_left_out_and_not_counted() -> None:
+    children = section(
+        _read_family(_family_of(FakeRef("hc1"), FakeRef("hc2", private=True))), "children"
+    )
+
+    assert ids(children) == ["I0203"] and children.matched == 1
+
+
+def test_f3_family_children_are_capped() -> None:
+    database = _family_of(*(FakeRef(f"hk{n}") for n in range(26)))
+    for n in range(26):
+        database.add(FakePerson(f"hk{n}", f"I{300 + n:04d}"))
+
+    _assert_capped(section(_read_family(database), "children"), 26)
+
+
+def family_route(gramps_id: str) -> str:
+    return "/find/record?" + urlencode({"gramps_id": gramps_id, "kind": "family"})
+
+
+def test_f4_a_family_answers_plain_json_over_the_route(tmp_path: Path) -> None:
+    database = _family_of(
+        FakeRef("hc1", father_relation="Birth", mother_relation="Adopted"),
+        FakeRef("hc2", father_relation=None, mother_relation=None),
+    )
+    with running_host(tmp_path, FakeDbState(db=database)) as (host, loop):
+        answer = ask(host, loop, route=family_route("F0201"))
+
+    assert answer.status == 200, answer.body
+    json.loads(json.dumps(answer.body))
+    _every_value_is_plain(answer.body)
+    assert [p["role"] for p in answer.body["parents"]["results"]] == ["father", "mother"]
+    rows = answer.body["children"]["results"]
+    assert (rows[0]["father_relation"], rows[0]["mother_relation"]) == ("Birth", "Adopted")
+    assert (rows[1]["father_relation"], rows[1]["mother_relation"]) == ("", "")
+
+
+def test_r2_1_childreftype_none_answers_empty_in_the_family_read() -> None:
+    record = _read_family(
+        _family_of(
+            FakeRef(
+                "hc1",
+                father_relation=FakeRelation("None", 0),
+                mother_relation=FakeRelation("Birth", 1),
+            ),
+        )
+    )
+
+    detail = section(record, "children").matches[0].detail
+    assert detail == {"father_relation": "", "mother_relation": "Birth"}
+
+
+def test_r2_1_a_custom_type_spelt_none_is_kept_because_its_value_is_not_none() -> None:
+    record = _read_family(_family_of(FakeRef("hc1", father_relation=FakeRelation("None", 7))))
+
+    assert section(record, "children").matches[0].detail["father_relation"] == "None"

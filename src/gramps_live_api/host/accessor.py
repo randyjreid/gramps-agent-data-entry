@@ -1935,7 +1935,9 @@ def read_record(gramps_id: str, kind: str = "") -> reads.Record:
 
 
 def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record:
-    """The answer for one PUBLIC record. A person and an event carry lists; the rest do not."""
+    """The answer for one PUBLIC record. A person, an event and a family carry lists.
+
+    The rest do not."""
     gramps_id = str(obj.get_gramps_id())
     display = _display_of(database, kind, obj)
     if kind == "person":
@@ -1960,6 +1962,17 @@ def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record
             sections=(
                 ("participants", _participants_of(database, obj)),
                 ("citations", _citations_of(database, obj)),
+            ),
+        )
+    if kind == "family":
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            sections=(
+                ("parents", _parents_in(database, obj)),
+                ("children", _family_children(database, obj)),
             ),
         )
     return reads.Record(found=True, kind=kind, gramps_id=gramps_id, display=display)
@@ -2019,7 +2032,7 @@ def _place_name(place: typing.Any) -> str:
     return str(place.get_name().get_value() or place.get_title() or "")
 
 
-def _event_detail(database: typing.Any, event: typing.Any) -> dict[str, str | bool]:
+def _event_detail(database: typing.Any, event: typing.Any) -> dict[str, str | int | bool]:
     """An event's own fields, every one already plain text."""
     place = _place_of(database, event)
     date = event.get_date_object()
@@ -2117,3 +2130,363 @@ def _participants_of(database: typing.Any, event: typing.Any) -> reads.Found:
             (False, reads.Match(str(record.get_gramps_id()), shown, {"kind": what, "role": role}))
         )
     return reads.bound(rows)
+
+
+# ---------------------------------------------------------------------------
+# A family's members (M4) and a person's pedigree (M5). Read-only, keyed lookups.
+# ---------------------------------------------------------------------------
+
+_CHILD_REF_NONE = 0
+"""``ChildRefType.NONE`` in Gramps 6.0.8 (``gen/lib/childreftype.py``): no relationship.
+
+⚠️ **Compared by its integer value, never by its text.** ``str()`` of a
+``ChildRefType`` is the TRANSLATED word, so a text comparison would answer
+differently under another locale, and a custom type the owner happened to call
+"None" would be emptied too."""
+
+
+def _relation(value: typing.Any) -> str:
+    """A child link's type as plain text, or ``""`` when it has none.
+
+    ⭐ **Build note R2-1.** ``_text`` empties only Python's ``None``; Gramps hands
+    back a ``ChildRefType`` object whose ``NONE`` value prints as ``"None"``.
+    Both mean *no relationship recorded*, so both answer ``""``.
+    """
+    if value is None:
+        return ""
+    if getattr(value, "value", None) == _CHILD_REF_NONE:
+        return ""
+    return str(value)
+
+
+def _parents_in(database: typing.Any, family: typing.Any) -> reads.Found:
+    """A PUBLIC family's father then mother, each with their role.
+
+    ⛔ A private parent is dropped and not counted. ⚠️ The same person in both
+    slots gives two rows, which is what makes that data error inspectable.
+    """
+    rows = []
+    for role, handle in (
+        ("father", family.get_father_handle()),
+        ("mother", family.get_mother_handle()),
+    ):
+        if not handle:
+            continue
+        person = _public(database.get_person_from_handle(handle))
+        if person is None:
+            continue
+        rows.append(
+            (
+                False,
+                reads.Match(
+                    str(person.get_gramps_id()),
+                    _person_display(person, database),
+                    {"role": role},
+                ),
+            )
+        )
+    return reads.bound(rows)
+
+
+def _family_children(database: typing.Any, family: typing.Any) -> reads.Found:
+    """A PUBLIC family's children in the family's order, each with both link types.
+
+    ⛔ **A private ``ChildRef`` or a private child is dropped and not counted**,
+    the rule ``_family_display`` already applies to its child count. Not
+    ``_children_of``, which belongs to the write path.
+
+    ``father_relation`` carries Gramps' ``ChildRef.frel`` and ``mother_relation``
+    its ``mrel``.
+    """
+    rows = []
+    for ref in family.get_child_ref_list():
+        if _public(ref) is None:
+            continue
+        child = _public(database.get_person_from_handle(ref.ref))
+        if child is None:
+            continue
+        rows.append(
+            (
+                False,
+                reads.Match(
+                    str(child.get_gramps_id()),
+                    _person_display(child, database),
+                    {
+                        "father_relation": _relation(ref.get_father_relation()),
+                        "mother_relation": _relation(ref.get_mother_relation()),
+                    },
+                ),
+            )
+        )
+    return reads.bound(rows)
+
+
+def _step(budget: list[int]) -> bool:
+    """Spend one step of the walk's scan budget (build note R1-3), or report it gone.
+
+    ``budget[0]`` is what is left; it goes negative once a step was refused, which
+    is how the walk knows it was cut short rather than merely finished.
+    """
+    if budget[0] <= 0:
+        budget[0] = -1
+        return False
+    budget[0] -= 1
+    return True
+
+
+def _followed_family(
+    database: typing.Any, person: typing.Any, budget: list[int]
+) -> tuple[list[tuple[typing.Any, typing.Any]], bool]:
+    """Every PUBLIC parent family joined to ``person`` by a PUBLIC ``ChildRef``, in order.
+
+    The first is the family the walk follows (A2); the rest are the person's
+    ``other_parent_families``. Returns ``(families, complete)``; ``complete`` is
+    False when the scan budget ran out, and then the list is empty, because a
+    partial list would name a followed family that is not the first.
+
+    ⛔ **The order comes from ``get_parent_family_handle_list()``**, never
+    ``get_main_parents_family_handle()``, which the privacy map does not know.
+    Whenever it is visible, the first entry IS Gramps' main parents.
+
+    ⛔ **The membership is gated on the family's side**, as in
+    ``_membership_is_public``: the first ``ChildRef`` naming the person decides,
+    and a family with no ``ChildRef`` for them is not followed, because there is
+    no link to report a type for.
+
+    ⚠️ **Every child of each family is inspected, not only up to the person**,
+    so that ``_family_display`` on an ``other_parent_families`` row walks a list
+    the budget already paid for.
+    """
+    handle = person.get_handle()
+    tried = set()
+    joined = []
+    for family_handle in person.get_parent_family_handle_list():
+        if not _step(budget):
+            return [], False
+        if family_handle in tried:
+            continue
+        tried.add(family_handle)
+        family = _public(database.get_family_from_handle(family_handle))
+        if family is None:
+            continue
+        link = None
+        decided = False
+        for ref in family.get_child_ref_list():
+            if not _step(budget):
+                return [], False
+            if not decided and ref.ref == handle:
+                decided = True
+                link = _public(ref)
+        if link is None:
+            continue
+        joined.append((family, link))
+    return joined, True
+
+
+def _vital(database: typing.Any, ref: typing.Any) -> tuple[str, str]:
+    """``(date, place)`` of the event behind a birth or death reference, or ``""`` each.
+
+    ⛔ **The reference, the event and the place are each gated**, as
+    ``_person_display`` gates the birth year: a private one empties its field
+    and the row stays.
+    """
+    if ref is None or _public(ref) is None:
+        return "", ""
+    event = _public(database.get_event_from_handle(ref.ref))
+    if event is None:
+        return "", ""
+    date = event.get_date_object()
+    shown = str(date) if date is not None and not date.is_empty() else ""
+    return shown, _place_name(_place_of(database, event))
+
+
+def _ancestor_fields(
+    database: typing.Any, person: typing.Any, budget: list[int]
+) -> tuple[dict[str, str | reads.Found], tuple[typing.Any, typing.Any] | None]:
+    """One PUBLIC ancestor's own fields, and the ``(family, ChildRef)`` the walk follows.
+
+    ⛔ **Person-derived fields only.** ``relation`` belongs to the LINK from the
+    child below, not to the person, so it is never here and never memoized
+    (review round 1, finding 1): the same ancestor can be reached through a
+    Birth link at one number and an Adopted link at another.
+    """
+    families, _ = _followed_family(database, person, budget)
+    birth_date, birth_place = _vital(database, person.get_birth_ref())
+    death_date, death_place = _vital(database, person.get_death_ref())
+    others = [
+        (
+            False,
+            reads.Match(
+                str(family.get_gramps_id()),
+                _family_display(database, family),
+                {
+                    "father_relation": _relation(link.get_father_relation()),
+                    "mother_relation": _relation(link.get_mother_relation()),
+                },
+            ),
+        )
+        for family, link in families[1:]
+    ]
+    fields: dict[str, str | reads.Found] = {
+        "birth_date": birth_date,
+        "birth_place": birth_place,
+        "death_date": death_date,
+        "death_place": death_place,
+        "parent_family": str(families[0][0].get_gramps_id()) if families else "",
+        "other_parent_families": reads.bound(others),
+    }
+    return fields, (families[0] if families else None)
+
+
+def _a_public_parent(database: typing.Any, family: typing.Any) -> bool:
+    """Whether a followed family has a parent that would have produced a row."""
+    for handle in (family.get_father_handle(), family.get_mother_handle()):
+        if handle and _public(database.get_person_from_handle(handle)) is not None:
+            return True
+    return False
+
+
+def _ancestor_row(
+    number: int,
+    generation: int,
+    known: tuple[str, str, dict[str, str | reads.Found]],
+    relation: str,
+    repeat_of: int,
+) -> reads.Match:
+    """One row of a pedigree: the memoized person, plus this appearance's own link."""
+    gramps_id, display, fields = known
+    detail: dict[str, str | int | bool | reads.Found] = {
+        "number": number,
+        "generation": generation,
+        "relation": relation,
+    }
+    detail.update(fields)
+    detail["repeat_of"] = repeat_of
+    return reads.Match(gramps_id, display, detail)
+
+
+@mainthread.on_main_thread
+def ancestors(gramps_id: str, generations: str = "") -> reads.Record:
+    """A person's ancestors as one flat list in Ahnentafel order (M5).
+
+    ⭐ **Use-derived.** *Everyone alive in a date range* needed every ancestor,
+    and with no read for it the answer came from a months-old export that still
+    showed an adoptive line as biological.
+
+    ⛔ **Absent and private are different answers**, as in ``read_record``: no
+    such person is ``found`` False; a private one is refused BY NAME.
+
+    ⚠️ **Keyed lookups only**: no ``iter_*`` and no backlinks. At most 63 people,
+    and the parent-family scan is bounded by ``reads.ANCESTOR_SCAN_BUDGET``.
+    """
+    wanted = reads.require_term(gramps_id)
+    limit = reads.generations_from(generations)
+    if _DBSTATE is None:
+        return reads.Record()
+    database = _DBSTATE.db
+    existed, subject = _by_gramps_id(database, "person", wanted)
+    if existed and subject is None:
+        raise reads.TargetIsPrivate(f"person {wanted} is marked private in this tree")
+    if subject is None:
+        return reads.Record()
+    return _pedigree(database, subject, limit)
+
+
+def _pedigree(database: typing.Any, subject: typing.Any, limit: int) -> reads.Record:
+    """The breadth-first walk behind ``ancestors``. ``subject`` is PUBLIC.
+
+    **A1:** the father of n is 2n and the mother 2n+1; a number whose parent is
+    missing or private has no row and is never reused, and ⛔ **nothing is walked
+    through a private person**, because a row at 4 under a gap at 2 would show
+    that a hidden person sits at 2.
+
+    **A3:** a person reached again gets a row carrying ``repeat_of`` and that
+    appearance's own ``relation``, and their parents are not walked again.
+    Breadth first, so the first appearance always has the lowest number; this is
+    also what ends a data loop.
+
+    **R1-3:** when the scan budget runs out the walk adds no further rows and the
+    answer says ``cut_short``.
+    """
+    budget = [reads.ANCESTOR_SCAN_BUDGET]
+    known: dict[typing.Any, tuple[str, str, dict[str, str | reads.Found]]] = {}
+    followed: dict[typing.Any, tuple[typing.Any, typing.Any] | None] = {}
+    first: dict[typing.Any, int] = {}
+    hidden: set[typing.Any] = set()
+    rows: list[reads.Match] = []
+    more = False
+
+    start = subject.get_handle()
+    fields, link = _ancestor_fields(database, subject, budget)
+    known[start] = (str(subject.get_gramps_id()), _person_display(subject, database), fields)
+    followed[start] = link
+    first[start] = 1
+    rows.append(_ancestor_row(1, 0, known[start], "", 0))
+
+    level = [(1, start)]
+    generation = 0
+    while level and budget[0] >= 0:
+        below = []
+        for number, handle in level:
+            if budget[0] < 0:
+                break
+            link = followed[handle]
+            if link is None:
+                continue
+            family, ref = link
+            if generation >= limit:
+                more = more or _a_public_parent(database, family)
+                continue
+            for slot, parent_handle, relation in (
+                (2 * number, family.get_father_handle(), ref.get_father_relation()),
+                (2 * number + 1, family.get_mother_handle(), ref.get_mother_relation()),
+            ):
+                if budget[0] < 0:
+                    break
+                if not parent_handle or parent_handle in hidden:
+                    continue
+                if parent_handle in first:
+                    rows.append(
+                        _ancestor_row(
+                            slot,
+                            generation + 1,
+                            known[parent_handle],
+                            _relation(relation),
+                            first[parent_handle],
+                        )
+                    )
+                    continue
+                parent = _public(database.get_person_from_handle(parent_handle))
+                if parent is None:
+                    hidden.add(parent_handle)
+                    continue
+                fields, up = _ancestor_fields(database, parent, budget)
+                known[parent_handle] = (
+                    str(parent.get_gramps_id()),
+                    _person_display(parent, database),
+                    fields,
+                )
+                followed[parent_handle] = up
+                first[parent_handle] = slot
+                rows.append(
+                    _ancestor_row(
+                        slot, generation + 1, known[parent_handle], _relation(relation), 0
+                    )
+                )
+                below.append((slot, parent_handle))
+        level = below
+        generation += 1
+
+    rows.sort(key=lambda match: int(typing.cast(int, match.detail["number"])))
+    return reads.Record(
+        found=True,
+        kind="person",
+        gramps_id=str(subject.get_gramps_id()),
+        display=_person_display(subject, database),
+        detail={
+            "generations": limit,
+            "more_generations": more,
+            "cut_short": budget[0] < 0,
+        },
+        sections=(("ancestors", reads.bound((False, row) for row in rows)),),
+    )

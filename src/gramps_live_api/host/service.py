@@ -282,9 +282,10 @@ _READS = {
     "orphans": "find_orphans",
     "changed": "changed_since",
     "record": "read_record",
+    "ancestors": "ancestors",
 }
 
-_TWO_ARGUMENT_READS = ("citation", "notes", "citations", "changed", "record")
+_TWO_ARGUMENT_READS = ("citation", "notes", "citations", "changed", "record", "ancestors")
 """⚠️ Which reads take a second query parameter. Named rather than inlined,
 because the list is checked in one place and read in another."""
 
