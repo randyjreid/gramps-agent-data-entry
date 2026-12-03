@@ -1,4 +1,4 @@
-"""The live reads and the document write path, and nothing else on the wire.
+"""The live reads, the document write path and its proposal store, and nothing else on the wire.
 
 ⚠️ **Two things an agent may not do, and they are the whole design.**
 
@@ -45,13 +45,14 @@ unit-tested on a runner that has never seen Gramps or an MCP client.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from mcp.server import MCPServer
 
@@ -79,12 +80,14 @@ TOOL_NAMES = frozenset(
         "changed_since",
         "read_record",
         "document_status",
+        "withdraw_document",
+        "pending_documents",
     }
 )
 """The whole surface, and the tests assert the server's own answer equals this.
 
-⚠️ **It has been three, then five, then sixteen, then seventeen, and it is now
-eighteen**, and the number was never the invariant. What criterion 1 is actually
+⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
+and it is now twenty**, and the number was never the invariant. What criterion 1 is actually
 about survives the note flow's retirement unchanged: the surface is asserted
 against what the server exposes rather than against a comment.
 ⛔ **``approve_document`` still answers *shown*, not *written*.** What the owner
@@ -405,19 +408,36 @@ APPROVE_DOCUMENT_DESCRIPTION = (
     "proposal -- nothing you pass here reaches the dialog except which proposal "
     "to show. Returns as soon as the dialog is up; it does NOT report what the "
     "owner decided. document_status reports it afterwards. Gramps must be open. "
-    "Ask the owner to look at Gramps."
+    "Ask the owner to look at Gramps. A withdrawn proposal is refused."
 )
 
 DOCUMENT_STATUS_DESCRIPTION = (
     "What happened to one proposal, by proposal_id, without asking the owner. "
     "Call it after approve_document; it never waits. state: pending (stored, not "
-    "sent); dispatched (Gramps has it, dialog not yet open); shown (dialog open); "
+    "sent); withdrawn (withdraw_document was called; it can never be approved); "
+    "dispatched (Gramps has it, dialog not yet open); shown (dialog open); "
     "written, with the Gramps IDs created and attached; unchanged (approved, but "
     "the tree already held everything); cancelled; refused (reason says why); "
     "failed (an error before writing, nothing written); unknown (nothing recorded "
     "says how it ended, e.g. Gramps closed or is still finishing: check the tree "
     "before proposing again). IDs are listed only while Gramps has the same tree "
     "open, and a record since marked private or removed is not listed."
+)
+
+WITHDRAW_DOCUMENT_DESCRIPTION = (
+    "Withdraw a stored proposal, by proposal_id, so it can never be approved. Use "
+    "it on a draft that was dropped or replaced, so a later approve_document cannot "
+    "put it in front of the owner. Writes nothing to the tree and works with Gramps "
+    "closed. Only a pending proposal can be withdrawn: one already sent to Gramps is "
+    "refused, naming its state, because withdrawing cannot undo a dialog or a write. "
+    "Withdrawing twice answers already_withdrawn."
+)
+
+PENDING_DOCUMENTS_DESCRIPTION = (
+    "The stored proposals nothing has approved or withdrawn, oldest first: "
+    "proposal_id, created (null for older proposals), and the summary and preview "
+    "propose_document returned. Use it to find dropped drafts and withdraw them. It "
+    "reads the store only; withdraw_document checks fully before it acts."
 )
 
 
@@ -490,9 +510,13 @@ class Tools:
         directory = os.path.join(proposals.store_directory(copy.tree_dir), "documents")
         os.makedirs(directory, exist_ok=True)
         proposal_id = proposals.new_session()
+        # ⚠️ ``created`` is recorded here because nothing else holds it: the
+        # file's modification time is rewritten by ``unclaim``. Proposals stored
+        # before M3 have none and ``pending_documents`` answers ``null``.
         record = {
             "id": proposal_id,
             "session": self.session,
+            "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "graph": parsed.as_dict(),
         }
         path = os.path.join(directory, proposal_id + ".json")
@@ -615,33 +639,7 @@ class Tools:
             raise proposals.ProposalNotFound(
                 f"{proposal_id!r} is not the name of a document proposal"
             )
-        settings = config.load(self._environ)
-        if settings.copy_path is None:
-            raise config.ConfigError("no copy is configured")
-        copy = apply.authorise(settings.copy_path)
-
-        live = self._progress(proposal_id)
-        ended = outcomes.read_ended(
-            str(paths.state_directory(self._environ) / outcomes.DIRECTORY), proposal_id
-        )
-        trees = [copy.tree_dir]
-        if ended is not None and isinstance(ended.get("tree"), str):
-            trees.append(str(ended["tree"]))
-        journals = outcomes.find_journals(trees, proposal_id, document.UNDO_DIRECTORY)
-
-        directory = os.path.join(proposals.store_directory(copy.tree_dir), "documents")
-        store: str | None = None
-        # ⛔ The CLAIM first. ``claim_document`` creates it before it unlinks the
-        # original and suppresses that unlink's failure, so both can exist, and a
-        # claimed proposal is never "pending": ``approve_document`` refuses it.
-        if os.path.exists(os.path.join(directory, proposal_id + ".claimed.json")):
-            store = "claimed"
-        elif os.path.exists(os.path.join(directory, proposal_id + ".json")):
-            store = outcomes.PENDING
-
-        answer = outcomes.decide(
-            proposal_id, journals=journals, ended=ended, live=live, store=store
-        )
+        answer = self._decide(proposal_id, self._authorised().tree_dir)
         written_in = answer.pop("trees", None)
         if answer["state"] not in (outcomes.WRITTEN, outcomes.UNCHANGED):
             answer["created"] = None
@@ -656,6 +654,142 @@ class Tools:
         else:
             answer["created"], answer["attached"] = shown
         return answer
+
+    def withdraw_document(self, proposal_id: str) -> dict[str, object]:
+        """Make a stored proposal impossible to approve (M3). ⛔ Writes nothing to the tree.
+
+        ⭐ **The full check first.** ``_decide`` is the same gathering
+        ``document_status`` does, so a proposal whose journal, ended record or
+        live entry says it went to Gramps is refused by its state rather than
+        withdrawn: withdrawing cannot undo a dialog or a write (W3). Then
+        ``proposals.withdraw_document`` takes the claim lock, so an approval that
+        won a race in between is refused there (W5).
+
+        Works with Gramps closed: the host is asked only for the live entry, and
+        every failure of that is "no entry".
+        """
+        # ⛔ Before any path is built (W4): the id is agent-supplied filename text.
+        if not outcomes.valid(proposal_id):
+            raise proposals.ProposalNotFound(
+                f"{proposal_id!r} is not the name of a document proposal"
+            )
+        tree_dir = self._authorised().tree_dir
+        state = self._decide(proposal_id, tree_dir)["state"]
+        if state == outcomes.WITHDRAWN:
+            return {"proposal_id": proposal_id, "state": state, "already_withdrawn": True}
+        if state != outcomes.PENDING:
+            raise ToolRefusal(
+                f"document proposal {proposal_id!r} is {state}, not pending, so it cannot "
+                "be withdrawn: it was sent to Gramps, and withdrawing cannot undo a dialog "
+                "or a write. document_status says what happened."
+            )
+        directory = self._document_store(tree_dir)
+        did = proposals.withdraw_document(
+            os.path.join(directory, proposal_id + ".json"),
+            os.path.join(directory, proposal_id + ".claimed.json"),
+            proposal_id,
+        )
+        return {
+            "proposal_id": proposal_id,
+            "state": outcomes.WITHDRAWN,
+            "already_withdrawn": not did,
+        }
+
+    def pending_documents(self) -> dict[str, object]:
+        """Every stored proposal nothing has claimed or withdrawn. ⛔ The STORE's answer only.
+
+        ⚠️ It reads the store and nothing else: no journal, ended record or live
+        entry, and no tree lookup. ``withdraw_document`` does the full check
+        before it acts, so a proposal listed here that has in fact gone to Gramps
+        is refused there by its state, never wrongly withdrawn.
+
+        Each entry is ``proposal_id``, ``created``, and the ``summary`` and
+        ``preview`` ``propose_document`` returned, rebuilt from the stored graph.
+        A field that cannot be read is ``None`` and the entry is still listed.
+        No ``session`` field (W6).
+        """
+        directory = self._document_store(self._authorised().tree_dir)
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            names = []
+        entries: list[dict[str, object]] = []
+        for name in names:
+            stem, suffix = os.path.splitext(name)
+            if suffix != ".json" or not proposals._ID.fullmatch(stem):
+                continue
+            if os.path.exists(os.path.join(directory, stem + ".claimed.json")):
+                continue
+            entries.append(self._pending_entry(os.path.join(directory, name), stem))
+        entries.sort(
+            key=lambda e: (e["created"] is None, str(e["created"] or ""), str(e["proposal_id"]))
+        )
+        return {"pending": entries}
+
+    @staticmethod
+    def _pending_entry(path: str, proposal_id: str) -> dict[str, object]:
+        entry: dict[str, object] = {
+            "proposal_id": proposal_id,
+            "created": None,
+            "summary": None,
+            "preview": None,
+        }
+        try:
+            with open(path, encoding="utf-8") as handle:
+                record = json.load(handle)
+        except Exception:
+            return entry
+        if not isinstance(record, dict):
+            return entry
+        if isinstance(record.get("created"), str):
+            entry["created"] = record["created"]
+        try:
+            parsed = document.parse(record["graph"])
+            entry["summary"] = document.summary(parsed)
+            entry["preview"] = document.caller_preview(parsed)
+        except Exception:
+            pass
+        return entry
+
+    def _authorised(self) -> apply.WritableCopy:
+        settings = config.load(self._environ)
+        if settings.copy_path is None:
+            raise config.ConfigError("no copy is configured")
+        return apply.authorise(settings.copy_path)
+
+    @staticmethod
+    def _document_store(tree_dir: str) -> str:
+        return os.path.join(proposals.store_directory(tree_dir), "documents")
+
+    def _decide(self, proposal_id: str, tree_dir: str) -> dict[str, Any]:
+        """``outcomes.decide`` over everything that vouches for ``proposal_id``.
+
+        The gathering half of ``document_status``, shared with
+        ``withdraw_document``. ⚠️ The answer still carries ``trees`` and
+        unchecked ids: it is not returned to the agent as it stands.
+        """
+        live = self._progress(proposal_id)
+        ended = outcomes.read_ended(
+            str(paths.state_directory(self._environ) / outcomes.DIRECTORY), proposal_id
+        )
+        trees = [tree_dir]
+        if ended is not None and isinstance(ended.get("tree"), str):
+            trees.append(str(ended["tree"]))
+        journals = outcomes.find_journals(trees, proposal_id, document.UNDO_DIRECTORY)
+
+        directory = self._document_store(tree_dir)
+        store: str | None = None
+        # ⛔ The CLAIM first. ``claim_document`` creates it before it unlinks the
+        # original and suppresses that unlink's failure, so both can exist, and a
+        # claimed proposal is never "pending": ``approve_document`` refuses it.
+        # A claim that records a withdrawal reads withdrawn (M3).
+        claimed = os.path.join(directory, proposal_id + ".claimed.json")
+        if os.path.exists(claimed):
+            store = outcomes.WITHDRAWN if proposals.withdrawn(claimed) else "claimed"
+        elif os.path.exists(os.path.join(directory, proposal_id + ".json")):
+            store = outcomes.PENDING
+
+        return outcomes.decide(proposal_id, journals=journals, ended=ended, live=live, store=store)
 
     def _progress(self, proposal_id: str) -> str | None:
         """The running host's live entry, or ``None``.
@@ -930,6 +1064,14 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="document_status", description=DOCUMENT_STATUS_DESCRIPTION)
     def document_status(proposal_id: str) -> dict[str, object]:
         return tools.document_status(proposal_id)
+
+    @server.tool(name="withdraw_document", description=WITHDRAW_DOCUMENT_DESCRIPTION)
+    def withdraw_document(proposal_id: str) -> dict[str, object]:
+        return tools.withdraw_document(proposal_id)
+
+    @server.tool(name="pending_documents", description=PENDING_DOCUMENTS_DESCRIPTION)
+    def pending_documents() -> dict[str, object]:
+        return tools.pending_documents()
 
     @server.prompt(
         name=GETTING_STARTED_PROMPT,

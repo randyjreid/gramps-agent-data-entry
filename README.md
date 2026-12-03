@@ -206,7 +206,8 @@ server-side and returns an id and a preview; the second opens the user's approva
 create people, places, events, families, sources, citations and notes, and may attach citations and
 notes to records that already exist. **One graph is one approval and one transaction.**
 `document_status` then reports what happened to one proposal, from what was recorded, and answers
-*unknown* when nothing recorded says.
+*unknown* when nothing recorded says. `pending_documents` lists the proposals still waiting, and
+`withdraw_document` makes a dropped one impossible to approve.
 [`docs/census-brief.md`](docs/census-brief.md) is the working brief for driving them over a census.
 
 **The preview the agent gets and the one the user sees are different, and that difference is
@@ -282,9 +283,15 @@ own route, with its own parameters, its defaults for the arguments a caller omit
 token, together with the three ways the transport fails: no host running, a host that refuses, a
 host that is unreachable.
 
-⛔ **The two that write are not: `propose_document` and `approve_document`.** Their logic is
-exercised one layer down, against fakes, in the accessor and document modules. (This said *five*
-until R9; the other three were the note flow's, and they are gone.)
+⛔ **The two on the tree's write path are not: `propose_document` and `approve_document`.** Their
+logic is exercised one layer down, against fakes, in the accessor and document modules. (This said
+*five* until R9; the other three were the note flow's, and they are gone.)
+
+⛔ **Nor are the two that manage the proposal store: `withdraw_document` and `pending_documents`.**
+Neither writes to the tree. `withdraw_document` does change the store: it creates the claim marker
+that makes a proposal impossible to approve, the same lock approval takes. That lock is tested in
+`core.proposals` (`tests/unit/test_withdraw_claim.py`); both tools' own checks are called one layer
+down, against a fake host, in `tests/unit/test_withdraw_document.py`.
 
 ⚠️ **And a fake host is not Gramps.** That a route is called with the right parameters says nothing
 about what the tree would answer. The wiring from an MCP call, through the **real** HTTP listener,

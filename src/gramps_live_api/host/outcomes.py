@@ -49,6 +49,8 @@ CANCELLED = "cancelled"
 REFUSED = "refused"
 FAILED = "failed"
 UNKNOWN = "unknown"
+WITHDRAWN = "withdrawn"
+"""A STORE fact (M3), so it is not in ``ENDED_STATES``: nothing ended in Gramps."""
 
 ENDED_STATES = (WRITTEN, UNCHANGED, CANCELLED, REFUSED, FAILED)
 """What an ended record may say. ⛔ Anything else read back is ignored."""
@@ -289,8 +291,8 @@ def decide(
     """The state, from what vouches for it. First match wins.
 
     ``journals`` is ``find_journals``' answer; ``ended`` the ended record;
-    ``live`` the host's entry; ``store`` is ``"pending"``, ``"claimed"`` or
-    ``None``. Returns the answer before the privacy check: ``created`` and
+    ``live`` the host's entry; ``store`` is ``"pending"``, ``"claimed"``,
+    ``"withdrawn"`` or ``None``. Returns the answer before the privacy check: ``created`` and
     ``attached`` here are unchecked and carry a ``trees`` key the caller uses
     and never returns.
 
@@ -308,7 +310,10 @@ def decide(
     3. **Otherwise an ended record** that is not a write: its state. An ended
        record claiming a write with no journal at all reads unknown.
     4. **Otherwise the live entry.**
-    5. **Otherwise the store:** pending, or a claim nothing handled (unknown).
+    5. **Otherwise the store:** pending, a claim nothing handled (unknown), or
+       withdrawn. ⛔ Withdrawn is checked LAST: a journal, an ended record or a
+       live entry outranks it, so a withdrawal never reads as having undone a
+       dialog or a write (M3, W3).
     """
     ended = dict(ended) if ended else None
     voided = str(ended.get("void_intent") or "") if ended else ""
@@ -403,6 +408,9 @@ def decide(
             reason=NOT_HANDLED,
             detail="handed to Gramps, nothing recorded, and Gramps is not handling it now",
         )
+        return answer
+    if store == WITHDRAWN:
+        answer["state"] = WITHDRAWN
         return answer
 
     raise proposals.ProposalNotFound(f"no document proposal called {proposal_id!r}")
