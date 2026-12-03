@@ -294,19 +294,20 @@ citation, written as one transaction.
 > ⚠️ **The answer the agent gets is "accepted", not "written" — and not even "shown".** The host
 > **schedules** the dialog and replies immediately (`service._document` calls `schedule(show)` and
 > returns), because holding an HTTP connection open while a person reads would time out
-> mid-decision. **What happens next is between you and the dialog**, and the agent learns nothing
-> about it.
+> mid-decision. **What happens next is between you and the dialog.** The agent learns it only
+> afterwards, by calling `document_status`, which reports what was recorded and answers *unknown*
+> when nothing recorded says how it ended.
 >
 > ⛔ **So a reply does not prove a dialog appeared.** Two cases where it does not:
 >
 > * **another document is already awaiting approval** — the queued dialog is refused, with the
->   reason in `host.log`;
+>   reason in `host.log`, and `document_status` reads *refused*, reason `in-flight`;
 > * **Gramps closes first** — the queued callback never runs at all.
 >
 > ⚠️ **This page previously said the host "replies the moment the dialog is up".** That was false: it
 > replies the moment the dialog is *queued*. If an agent tells you a document was shown and you saw
-> nothing, **that is a state the system can genuinely be in** — check `host.log`, and propose it
-> again.
+> nothing, **that is a state the system can genuinely be in** — have it call `document_status`,
+> check `host.log`, and propose it again.
 
 ### What the dialog is for
 
@@ -369,9 +370,9 @@ preceded it.
 | `is not a Gramps family tree directory` | the path is not a tree at all — a different problem from the one above, and said differently on purpose |
 | `the open tree changed after the backup was taken` | the tree was closed or swapped while the dialog was up. The backup is of the old one, so the write is refused |
 
-`host.log` lives at `%APPDATA%\gramps-live-api\host.log` and is the only place a failure inside
-Gramps is visible — Gramps' plugin loader swallows exceptions and the all-in-one build has no
-console.
+`host.log` lives at `%APPDATA%\gramps-live-api\host.log` and is the only place the detail of a
+failure inside Gramps is visible — Gramps' plugin loader swallows exceptions and the all-in-one
+build has no console. `document_status` says only that it failed, never why.
 
 > ⛔ **If something did go wrong, [`docs/restoring.md`](restoring.md) is the procedure.** Read it
 > before you touch anything, and in particular before you delete anything.

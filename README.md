@@ -205,6 +205,8 @@ missing it is how a second household gets created for a couple who already have 
 server-side and returns an id and a preview; the second opens the user's approval. A graph may
 create people, places, events, families, sources, citations and notes, and may attach citations and
 notes to records that already exist. **One graph is one approval and one transaction.**
+`document_status` then reports what happened to one proposal, from what was recorded, and answers
+*unknown* when nothing recorded says.
 [`docs/census-brief.md`](docs/census-brief.md) is the working brief for driving them over a census.
 
 **The preview the agent gets and the one the user sees are different, and that difference is
