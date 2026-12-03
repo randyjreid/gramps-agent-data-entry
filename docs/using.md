@@ -382,6 +382,25 @@ build has no console. `document_status` says only that it failed, never why.
 > ⛔ **If something did go wrong, [`docs/restoring.md`](restoring.md) is the procedure.** Read it
 > before you touch anything, and in particular before you delete anything.
 
+### Changing names of people already in the tree: `propose_edit`
+
+`propose_document` never changes a record that is already in your tree. `propose_edit` does, for
+named fields of a person's names: the primary name's given name and surname, adding an alternate
+name, and removing one. It is approved in the same dialog, through `approve_document`.
+
+- The dialog shows a section **EDITING EXISTING** first, with each person read from the tree and one
+  line per change, `before -> after`. The before-value is what the tree holds, never what the agent
+  said it holds.
+- Every change names the value it expects to find. If the tree holds something else when the
+  proposal is made, or when you approve it, nothing is written.
+- A removed alternate name is bound to the exact name the proposal saw, every part of it. If that
+  name changed in any way since, the removal is refused.
+- The undo record lists each change with what was there before; [`docs/restoring.md`](restoring.md)
+  says how to reverse it.
+- A private person, or a private name, is never changed. A private alternate name is not visible to
+  `propose_edit` at all.
+- `document_status` reports `edited`: the people whose names were changed.
+
 ## Why `check` refuses a locked tree
 
 > ⚠️ **Why `locked` stops us, when the lock itself forbids nothing.** Gramps' lock is **advisory**: a
