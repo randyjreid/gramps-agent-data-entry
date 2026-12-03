@@ -136,11 +136,6 @@ def claim_document(path: str, claimed: str, proposal_id: str) -> dict[str, Any]:
             body = handle.read()
     except OSError:
         if os.path.exists(claimed):
-            raise ProposalError(
-                f"document proposal {proposal_id!r} has already been dispatched. "
-                "Propose it again if you need to show it once more."
-            ) from None
-        if os.path.exists(claimed):
             raise _claimed_refusal(claimed, proposal_id) from None
         raise ProposalNotFound(f"no document proposal called {proposal_id!r}") from None
 
