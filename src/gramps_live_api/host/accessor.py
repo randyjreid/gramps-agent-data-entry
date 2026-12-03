@@ -27,6 +27,7 @@ answer.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import typing
@@ -1830,6 +1831,53 @@ RECORD_KINDS = ("person", "family", "event", "place", "source", "citation", "not
 and ``CITED_KINDS``. ⚠️ **The kind is never worked out from the ID's prefix.**
 Prefixes are a per-tree preference and imported records keep their imported
 IDs, so ``S0036`` is looked up under every kind rather than assumed a source."""
+
+
+VISIBLE_KINDS = ("person", "family", "event", "place", "source", "citation", "note")
+"""Every kind ``visible_ids`` will check an ID under -- one per collection the
+writer reports. ⛔ Pinned against ``_by_gramps_id``'s branches by test, like the
+other ``*_KINDS``."""
+
+
+@mainthread.on_main_thread
+def visible_ids(tree: str, ids: dict[str, list[str]]) -> dict[str, list[str]] | None:
+    """Which of ``ids`` the OPEN tree holds and may show, or ``None`` if it is not ``tree``.
+
+    ⭐ **For ``document_status`` (G1).** The ids come from a journal on disk, and
+    since the write a record may have been marked private, deleted, or the
+    backup restored. Each id goes through ``_by_gramps_id``, so a private one
+    and a missing one are dropped the SAME way and nothing is counted: the
+    caller cannot run the difference backwards to learn a private record exists.
+
+    ⛔ **Same tree only.** Unblessed, closed, or a different path after
+    ``normcase(realpath)`` answers ``None``, and the caller reports no ids at
+    all. ``ids`` is keyed by kind; a kind not in ``VISIBLE_KINDS`` is dropped.
+    """
+    if _DBSTATE is None:
+        return None
+    database = _DBSTATE.db
+    if database is None or not database.is_open():
+        return None
+    outcome = document.blessing_of(database.get_save_path())
+    if not outcome.blessed:
+        return None
+
+    def same(path: str) -> str:
+        return os.path.normcase(os.path.realpath(path))
+
+    if same(str(outcome.message)) != same(str(tree)):
+        return None
+    shown: dict[str, list[str]] = {}
+    for kind, wanted in ids.items():
+        if kind not in VISIBLE_KINDS:
+            continue
+        kept: list[str] = []
+        for gramps_id in wanted:
+            existed, obj = _by_gramps_id(database, kind, str(gramps_id))
+            if existed and obj is not None and str(gramps_id) not in kept:
+                kept.append(str(gramps_id))
+        shown[kind] = kept
+    return shown
 
 
 @mainthread.on_main_thread

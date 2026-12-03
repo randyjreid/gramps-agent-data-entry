@@ -354,6 +354,9 @@ HOST_MODULES = (
     # package missing either of these starts no host -- and the one it would
     # fail on is the write surface's last check on what a person agrees to.
     "core._unrenderable",
+    # ⚠️ The proposal id's shape, which ``host.outcomes`` checks with the store's
+    # own rule rather than a copy of it (G1).
+    "core.proposals",
     "core.render_guard",
     "host.accessor",
     "host.auth",
@@ -362,6 +365,7 @@ HOST_MODULES = (
     "host.httpd",
     "host.log",
     "host.mainthread",
+    "host.outcomes",
     "host.paths",
     "host.reads",
     "host.service",

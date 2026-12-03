@@ -29,6 +29,7 @@ from gramps_live_api.host import (
     httpd,
     log,
     mainthread,
+    outcomes,
     paths,
     reads,
     status,
@@ -114,6 +115,8 @@ def start(
         # risk 4 is respected by measurement rather than by hope.
         read=functools.partial(_read, marshal),
         resolve=functools.partial(_resolve, marshal),
+        progress=_progress,
+        visible=functools.partial(_visible, marshal),
     )
 
     server = httpd.build(context)
@@ -199,8 +202,9 @@ def database_changed(host: Host, database: Any = None) -> None:
 def _document(
     marshal: mainthread.Marshal,
     schedule: Callable[[Callable[[], bool]], Any],
-    present: Callable[[dict[str, Any]], None] | None,
+    present: Callable[..., Any] | None,
     graph: dict[str, Any],
+    proposal_id: str | None = None,
 ) -> document.Blessing:
     """Check the tree may be written to, then SCHEDULE the dialog and return.
 
@@ -235,11 +239,33 @@ def _document(
         return document.Blessing(blessed=False, message="this host cannot show a dialog")
 
     def show() -> bool:
-        present(graph)
+        present(graph, proposal_id)
         return False
 
-    schedule(show)
+    # ⭐ The live entry, made IMMEDIATELY before scheduling (G1). ``begin`` never
+    # overwrites, so a retried dispatch cannot downgrade a dialog already
+    # ``shown``; and if scheduling raises, only an entry THIS dispatch made is
+    # removed, so a retry's failure cannot erase the first dispatch's entry.
+    created = outcomes.begin(proposal_id) if proposal_id is not None else False
+    try:
+        schedule(show)
+    except BaseException:
+        if created and proposal_id is not None:
+            outcomes.end(proposal_id)
+        raise
     return outcome
+
+
+def _progress(proposal_id: str) -> str | None:
+    """The live entry for ``proposal_id``. ⛔ Process memory only: no tree, no main thread."""
+    return outcomes.progress(proposal_id)
+
+
+def _visible(
+    marshal: mainthread.Marshal, tree: str, ids: dict[str, list[str]]
+) -> dict[str, list[str]] | None:
+    """Which of ``ids`` the OPEN tree still shows, or ``None`` if it is not ``tree``."""
+    return marshal.call(functools.partial(accessor.visible_ids, tree, ids))
 
 
 _READS = {
