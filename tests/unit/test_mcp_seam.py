@@ -163,7 +163,7 @@ def _restore_urlopen() -> Any:
 
 # ⭐ (tool name, keyword arguments, the route it must reach, the query it must send)
 #
-# ⛔ **All fifteen live reads, not the six this started with.** The first
+# ⛔ **All sixteen live reads, not the six this started with.** The first
 # version covered six and a section heading above it said *every live read*,
 # which was false in the file that exists to stop exactly that kind of claim.
 # A regression in any of the other seven passed the suite untouched.
@@ -226,6 +226,13 @@ LIVE_READS: tuple[tuple[str, dict[str, Any], str, dict[str, str]], ...] = (
         "/find/record",
         {"gramps_id": "X0001", "kind": "source"},
     ),
+    # ⭐ A pedigree. generations is an int to the caller and text on the wire.
+    (
+        "ancestors",
+        {"gramps_id": "X0001", "generations": 5},
+        "/find/ancestors",
+        {"gramps_id": "X0001", "generations": "5"},
+    ),
 )
 
 # ⛔ Tools whose DEFAULT for a second argument is what a caller usually gets, so
@@ -238,6 +245,7 @@ LIVE_READ_DEFAULTS: tuple[tuple[str, dict[str, Any], str, dict[str, str]], ...] 
     # ⛔ EMPTY, not "person". A default of any one kind turns a lookup of a
     # source ID into found false for a record that exists.
     ("read_record", {"gramps_id": "X0001"}, "/find/record", {"kind": ""}),
+    ("ancestors", {"gramps_id": "X0001"}, "/find/ancestors", {"generations": "3"}),
 )
 
 
