@@ -255,9 +255,10 @@ _READS = {
     "citations": "list_citations",
     "orphans": "find_orphans",
     "changed": "changed_since",
+    "record": "read_record",
 }
 
-_TWO_ARGUMENT_READS = ("citation", "notes", "citations", "changed")
+_TWO_ARGUMENT_READS = ("citation", "notes", "citations", "changed", "record")
 """⚠️ Which reads take a second query parameter. Named rather than inlined,
 because the list is checked in one place and read in another."""
 
@@ -267,13 +268,16 @@ def _resolve(marshal: mainthread.Marshal, graph: dict[str, Any]) -> document.Res
     return marshal.call(functools.partial(accessor.resolve_nodes, graph))
 
 
-def _read(marshal: mainthread.Marshal, which: str, first: str, second: str = "") -> reads.Found:
+def _read(
+    marshal: mainthread.Marshal, which: str, first: str, second: str = ""
+) -> reads.Found | reads.Record:
     """One live read, onto the main thread and back as plain data.
 
-    ⛔ **The handler never holds a Gramps object**, only ``reads.Found`` -- the
-    same shape the boundary keeps for ``/health`` and ``/person``.
+    ⛔ **The handler never holds a Gramps object**, only ``reads.Found`` or
+    ``reads.Record`` -- the same shape the boundary keeps for ``/health`` and
+    ``/person``.
     """
-    helper: Callable[..., reads.Found] = getattr(accessor, _READS[which])
+    helper: Callable[..., reads.Found | reads.Record] = getattr(accessor, _READS[which])
     # ⚠️ Two routes take a second argument -- the citation's page, and the note
     # lookup's record kind. Everything else takes one.
     if which in _TWO_ARGUMENT_READS:

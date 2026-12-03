@@ -36,7 +36,7 @@ import http.server
 import json
 import socketserver
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any, cast
@@ -104,6 +104,7 @@ READ_ROUTES = {
     "/find/citations": ("citations", ("gramps_id", "kind")),
     "/find/orphans": ("orphans", ("kind",)),
     "/find/changed": ("changed", ("since", "kind")),
+    "/find/record": ("record", ("gramps_id", "kind")),
 }
 """⭐ The live reads, and every one of them carries R3's precondition P2.
 
@@ -154,7 +155,7 @@ class Context:
     """⛔ Counts only. An aggregate over the whole tree names nobody, which is
     why it is allowed to answer without a search term when nothing else is."""
 
-    read: Callable[..., reads.Found]
+    read: Callable[..., reads.Found | reads.Record]
     """One live read of the open tree, marshalled. ⛔ Returns plain data, never
     a Gramps object -- the handler is on the HTTP thread."""
 
@@ -321,6 +322,9 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if isinstance(found, reads.Record):
+            self._respond(HTTPStatus.OK, {"ok": True, **_record_wire(found)})
+            return
         self._respond(HTTPStatus.OK, {"ok": True, **_found_wire(found)})
 
     def do_POST(self) -> None:
@@ -561,13 +565,45 @@ def _found_wire(found: reads.Found) -> dict[str, Any]:
     """
     return {
         "results": [
-            {"gramps_id": match.gramps_id, "display": match.display, **match.detail}
+            {"gramps_id": match.gramps_id, "display": match.display, **_detail_wire(match.detail)}
             for match in found.matches
         ],
         "shown": found.shown,
         "matched": found.matched,
         "withheld": found.withheld,
         "capped": found.capped,
+    }
+
+
+def _detail_wire(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """A row's detail on the wire: a nested ``reads.Found`` goes out as one more list.
+
+    ⭐ **Nothing put anything in ``detail`` before ``read_record``**, so every
+    existing answer is unchanged. Nesting is two levels at most, because only a
+    record's own rows carry a list.
+    """
+    return {
+        key: _found_wire(value) if isinstance(value, reads.Found) else value
+        for key, value in detail.items()
+    }
+
+
+def _record_wire(record: reads.Record) -> dict[str, Any]:
+    """One record by Gramps ID on the wire.
+
+    ⛔ **Not found carries nothing else**, the same shape ``_person_wire`` uses:
+    a ``kind`` or ``display`` there would be a claim about a record the tree does
+    not hold. A private record never reaches here; it is a 403 one level up.
+    """
+    if not record.found:
+        return {"found": False}
+    return {
+        "found": True,
+        "kind": record.kind,
+        "gramps_id": record.gramps_id,
+        "display": record.display,
+        **record.detail,
+        **{name: _found_wire(found) for name, found in record.sections},
     }
 
 
