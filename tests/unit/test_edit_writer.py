@@ -300,8 +300,12 @@ def test_e3_edit_befores_names_the_edit_field_and_tree_value() -> None:
     tree = FakeTree(person(log), log=log)
     with pytest.raises(WRITER.StaleEdit) as stale:
         WRITER.edit_befores(DbState(tree), dict(edits=[given_edit(was="Quilly")]))
+    # ⛔ Names the edit and field, never a value: this text reaches the ended
+    # record and host.log (/code-review r1).
+    for value in ("Quill", "Quilly", "Quillon"):
+        assert value not in str(stale.value)
     assert (
-        "'x1'" in str(stale.value) and "given" in str(stale.value) and "'Quill'" in str(stale.value)
+        "'x1'" in str(stale.value) and "given" in str(stale.value) and "I7001" in str(stale.value)
     )
 
 
@@ -619,3 +623,14 @@ def test_r1_the_shown_surname_agrees_between_accessor_and_writer(name: FakeName)
     fields = accessor._name_fields(name)
     assert fields is not None
     assert WRITER._shown_surname_of(name) == accessor._shown_surname(fields)
+
+
+def test_r1_the_edit_pass_refusal_carries_no_value() -> None:
+    """The write's own line, reached only if the tree moves inside the transaction."""
+    log = Log()
+    tree = FakeTree(person(log), log=log)
+    with pytest.raises(WRITER.StaleEdit) as stale:
+        WRITER._apply_edits(tree, None, [given_edit(was="Quilly")], {}, {}, None, None, None)
+    assert "'x1'" in str(stale.value) and "given" in str(stale.value)
+    for value in ("Quill", "Quilly", "Quillon"):
+        assert value not in str(stale.value)

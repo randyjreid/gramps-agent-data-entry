@@ -830,7 +830,7 @@ def _write_after_backup(
                 befores = writer.edit_befores(dbstate, graph)
             except writer.StaleEdit as stale:
                 note("ERROR", "document: refused after the dialog: " + str(stale))
-                record("refused", "stale", detail=str(stale))
+                record("refused", outcomes.STALE, detail=str(stale))
                 writer.tell(uistate, "Nothing was written", str(stale))
                 return False
 

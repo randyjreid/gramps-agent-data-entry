@@ -148,7 +148,10 @@ def test_e3_a_stale_edit_is_refused_at_re_resolve_before_the_backup(
 
     read = _status(tree)
     assert read["state"] == "refused" and read["reason"] == "target-refused"
-    assert "x1" in read["detail"] and "'Quill'" in read["detail"]
+    # ⛔ The ended record holds no tree data beyond Gramps IDs (/code-review r1).
+    assert "x1" in read["detail"] and "given" in read["detail"]
+    for value in ("Quill", "Quilly", "Quillon"):
+        assert value not in read["detail"]
     assert dialog.confirmed == [] and backups == [] and dialog.wrote == []
     assert log.calls == []
 
@@ -230,3 +233,65 @@ def test_e5_the_intent_journal_carries_the_before_values(
 class DbState:
     def __init__(self, db: Any) -> None:
         self.db = db
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1: a stored or logged refusal carries no tree value
+# ---------------------------------------------------------------------------
+
+
+class _Host:
+    """Stands in for the running host so the plugin's ``note`` lines are kept."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def note(self, level: str, message: str) -> None:
+        self.lines.append(f"{level} {message}")
+
+
+VALUES = ("Quill", "Quillan", "Quilly", "Quillon")
+
+
+def test_r1_a_re_resolve_refusal_keeps_values_out_of_the_record_and_the_log(
+    plugin: ModuleType, monkeypatch: pytest.MonkeyPatch, tree: Path
+) -> None:
+    log = Log()
+    database = FakeTree(_person(log), log=log)
+    _setup(plugin, monkeypatch, tree, database, _Dialog(), log)
+    host = _Host()
+    monkeypatch.setitem(plugin._RUNNING, "host", host)
+
+    plugin._present(DbState(database), None, dict(edits=[_given(was="Quilly")]), proposal_id=ID)
+
+    read = _status(tree)
+    assert read["reason"] == outcomes.TARGET_REFUSED and "x1" in read["detail"]
+    assert host.lines, "nothing was logged, so this test proves nothing about the log"
+    for value in VALUES:
+        assert value not in read["detail"]
+        assert not [line for line in host.lines if value in line], host.lines
+
+
+def test_r1_an_after_dialog_refusal_is_STALE_and_keeps_values_out(
+    plugin: ModuleType, monkeypatch: pytest.MonkeyPatch, tree: Path
+) -> None:
+    log = Log()
+    person = _person(log)
+    database = FakeTree(person, log=log)
+
+    def hand_edit() -> None:
+        person.primary_name.first_name = "Quillan"
+
+    _setup(plugin, monkeypatch, tree, database, _Dialog(during_dialog=hand_edit), log)
+    host = _Host()
+    monkeypatch.setitem(plugin._RUNNING, "host", host)
+
+    plugin._present(DbState(database), None, dict(edits=[_given()]), proposal_id=ID)
+
+    read = _status(tree)
+    assert read["state"] == "refused" and read["reason"] == outcomes.STALE
+    assert "x1" in read["detail"] and "given" in read["detail"]
+    assert host.lines
+    for value in VALUES:
+        assert value not in read["detail"]
+        assert not [line for line in host.lines if value in line], host.lines

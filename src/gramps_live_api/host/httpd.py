@@ -504,7 +504,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         if graph.edits:
             edit_answer = {
                 "unappliable": [
-                    {"id": local, "reason": reason} for local, reason in resolution.unappliable
+                    # ⚠️ The AGENT-facing reasons, which may name the tree's
+                    # current value; the plugin's record and log never do.
+                    {"id": local, "reason": reason}
+                    for local, reason in resolution.unappliable_for_agent
                 ],
                 "matched": [
                     {"id": state.local_id, "digest": state.matched}

@@ -986,10 +986,15 @@ def _edit_state(
                 )
             )
         if current != edit["was"]:
+            # ⛔ **No value in ``problem``** (C2 PR 1, /code-review r1): it reaches
+            # the ended record and host.log, which hold no tree data beyond Gramps
+            # IDs. The tree's value rides in ``current``, for the agent only.
             return state(
                 before=current,
+                current=current,
                 problem=(
-                    f"{field_name} on {gramps_id}: the tree holds {current!r}, not {edit['was']!r}"
+                    f"{field_name} on {gramps_id}: the tree no longer holds the value "
+                    "this edit expects"
                 ),
             )
         return state(before=current)

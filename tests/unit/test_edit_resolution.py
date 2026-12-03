@@ -131,10 +131,17 @@ def test_an_edit_target_is_resolved_for_EDIT_not_attach() -> None:
 
 def test_e3_a_stale_given_is_unappliable_naming_id_field_and_tree_value() -> None:
     resolution = resolve(Tree(who()), given_edit(was="Quilly", now="Quillon"))
+    # ⛔ Value-free where it can be stored or logged (/code-review r1): the
+    # refusal the plugin records names the edit and field, never a name.
     ((local, reason),) = resolution.unappliable
-    assert local == "x1" and "given" in reason and "'Quill'" in reason
+    assert local == "x1" and "given" in reason
     refusal = resolution.refusal() or ""
-    assert "x1" in refusal and "'Quill'" in refusal
+    assert "x1" in refusal and "given" in refusal
+    for value in ("Quill", "Quilly", "Quillon"):
+        assert value not in reason and value not in refusal
+    # ⭐ The AGENT is told the tree's current value, to correct ``was`` (E3).
+    ((_local, told),) = resolution.unappliable_for_agent
+    assert "'Quill'" in told and "given" in told
 
 
 def test_a_current_was_gives_the_tree_form_as_before() -> None:

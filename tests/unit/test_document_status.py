@@ -398,3 +398,13 @@ def test_br3_a_state_that_is_not_a_write_carries_no_edited_key(tmp_path: Path) -
     _store(tree, ".claimed.json")
     _ended(state, state="refused", reason="stale")
     assert "edited" not in tools.document_status(ID)
+
+
+def test_r1_the_STALE_reason_reads_back_through_document_status(tmp_path: Path) -> None:
+    """/code-review r1: the declared constant round-trips, with its detail."""
+    tools, tree, state = _tools(tmp_path, None)
+    _store(tree, ".claimed.json")
+    _ended(state, state="refused", reason=outcomes.STALE, detail="edit 'x1' (given on I0001)")
+    answer = tools.document_status(ID)
+    assert answer["state"] == "refused" and answer["reason"] == "stale" == outcomes.STALE
+    assert answer["detail"] == "edit 'x1' (given on I0001)"

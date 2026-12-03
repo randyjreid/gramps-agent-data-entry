@@ -430,7 +430,18 @@ class EditState:
     field: str
     before: str = ""
     problem: str | None = None
-    """Why this edit cannot be applied to the tree as it is now, or ``None``."""
+    """Why this edit cannot be applied to the tree as it is now, or ``None``.
+
+    ⛔ **Never a value: edit field and Gramps ID only.** It reaches the ended
+    record and ``host.log`` through ``Resolution.refusal``, and those hold no
+    tree data beyond Gramps IDs (C2 PR 1, /code-review r1)."""
+
+    current: str = ""
+    """For a stale ``given`` or ``surname``: the value the tree holds now.
+
+    ⚠️ **For the AGENT only**, through ``Resolution.unappliable_for_agent`` and
+    ``/resolve``. The target already passed the privacy gate, so it is a value
+    ``read_record`` returns; it is never stored or logged."""
 
     matched: str = ""
     """For a removal: the digest of the whole ``Name`` it matched."""
@@ -548,8 +559,29 @@ class Resolution:
 
     @property
     def unappliable(self) -> tuple[tuple[str, str], ...]:
-        """``(edit id, reason)`` for every edit the tree as it is now refuses."""
+        """``(edit id, reason)`` for every edit the tree refuses. ⛔ Value-free.
+
+        This is what ``refusal()`` uses, so the plugin's ended record and log
+        carry no tree value.
+        """
         return tuple((edit.local_id, edit.problem) for edit in self.edits if edit.problem)
+
+    @property
+    def unappliable_for_agent(self) -> tuple[tuple[str, str], ...]:
+        """``unappliable`` with the tree's current value named where one applies.
+
+        ⚠️ **Agent-facing only**: ``/resolve`` answers with this, and
+        ``propose_edit`` refuses with it, so the agent can correct ``was`` in one
+        step (plan E3). Never stored, never logged.
+        """
+        return tuple(
+            (
+                edit.local_id,
+                edit.problem + (f" -- the tree holds {edit.current!r}" if edit.current else ""),
+            )
+            for edit in self.edits
+            if edit.problem
+        )
 
     def by_local_id(self) -> dict[str, Resolved]:
         return {node.local_id: node for node in self.nodes}

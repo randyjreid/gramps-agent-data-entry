@@ -565,9 +565,11 @@ def edit_befores(dbstate, graph):
                     "more than one surname component. Nothing was written."
                 )
             if current != edit.get("was"):
+                # ⛔ No value, the tree's or the proposal's: this text reaches the
+                # ended record and host.log (C2 PR 1, /code-review r1).
                 raise StaleEdit(
-                    f"edit {local!r} ({field} on {gramps_id}): the tree now holds "
-                    f"{current!r}, not {edit.get('was')!r}. Nothing was written."
+                    f"edit {local!r} ({field} on {gramps_id}): the tree no longer holds "
+                    "the value this edit expects. Nothing was written."
                 )
             entry["before"] = current
         elif field == REMOVE_NAME:
@@ -711,14 +713,20 @@ def _apply_edits(database, trans, edits, handles, kinds, name_class, surname_cla
                 if field == "given":
                     before = _given_of(primary)
                     if before != edit.get("was"):
-                        raise StaleEdit(f"edit {edit.get('id')!r}: the tree holds {before!r}")
+                        raise StaleEdit(
+                            f"edit {edit.get('id')!r} ({field} on {gramps_id}): the tree no longer "
+                            "holds the value this edit expects"
+                        )
                     primary.set_first_name(now)
                     restore = {"before": before}
                 else:
                     surnames = list(primary.get_surname_list() or [])
                     before = _surname_of(primary)
                     if before is None or before != edit.get("was"):
-                        raise StaleEdit(f"edit {edit.get('id')!r}: the tree holds {before!r}")
+                        raise StaleEdit(
+                            f"edit {edit.get('id')!r} ({field} on {gramps_id}): the tree no longer "
+                            "holds the value this edit expects"
+                        )
                     if surnames:
                         surnames[0].set_surname(now)
                         restore = {"before": before, "surname_created": False}

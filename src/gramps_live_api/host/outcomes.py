@@ -69,6 +69,8 @@ END_NOT_RECORDED = "end-not-recorded"
 NOT_HANDLED = "claimed-not-handled"
 COMMITS_NOT_RECORDED = "commits-not-recorded"
 JOURNAL_NOT_FOUND = "journal-not-found"
+STALE = "stale"
+"""An edit's expectation about the tree failed after the dialog (C2 PR 1)."""
 
 DIRECTORY = "outcomes"
 """Under the host's state directory. ⚠️ Not inside the tree: an ended record
