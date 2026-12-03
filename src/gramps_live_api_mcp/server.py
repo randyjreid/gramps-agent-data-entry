@@ -631,10 +631,13 @@ class Tools:
 
         directory = os.path.join(proposals.store_directory(copy.tree_dir), "documents")
         store: str | None = None
-        if os.path.exists(os.path.join(directory, proposal_id + ".json")):
-            store = outcomes.PENDING
-        elif os.path.exists(os.path.join(directory, proposal_id + ".claimed.json")):
+        # ⛔ The CLAIM first. ``claim_document`` creates it before it unlinks the
+        # original and suppresses that unlink's failure, so both can exist, and a
+        # claimed proposal is never "pending": ``approve_document`` refuses it.
+        if os.path.exists(os.path.join(directory, proposal_id + ".claimed.json")):
             store = "claimed"
+        elif os.path.exists(os.path.join(directory, proposal_id + ".json")):
+            store = outcomes.PENDING
 
         answer = outcomes.decide(
             proposal_id, journals=journals, ended=ended, live=live, store=store

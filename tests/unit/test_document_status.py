@@ -208,6 +208,28 @@ def test_a_claim_with_no_host_or_an_old_one_reads_unknown(tmp_path: Path, host: 
     assert answer["state"] == "unknown" and answer["reason"] == "claimed-not-handled"
 
 
+@pytest.mark.parametrize(
+    "host",
+    [None, Host(**{"/document/progress": {"ok": True, "progress": None}})],
+    ids=["no-host", "host-with-no-entry"],
+)
+def test_a_claim_beside_a_pending_file_reads_the_claim_not_pending(
+    tmp_path: Path, host: Any
+) -> None:
+    """PR #286 bot finding: ``claim_document`` can leave both files behind.
+
+    It creates the claim, then unlinks the original with the failure suppressed
+    -- a crash between the two, or a sharing violation on Windows. The proposal
+    is claimed and ``approve_document`` refuses it, so it is not ``pending``.
+    """
+    tools, tree, _ = _tools(tmp_path, host)
+    _store(tree, ".json")
+    _store(tree, ".claimed.json")
+    answer = tools.document_status(ID)
+    assert answer["state"] != "pending", "a claimed proposal read as never sent"
+    assert answer["state"] == "unknown" and answer["reason"] == "claimed-not-handled"
+
+
 def test_nothing_at_all_is_not_found(tmp_path: Path) -> None:
     tools, _, _ = _tools(tmp_path, None)
     with pytest.raises(proposals.ProposalNotFound):
