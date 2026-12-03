@@ -71,6 +71,19 @@ class UnknownKind(ReadRefused):
     """
 
 
+class AmbiguousId(UnknownKind):
+    """One Gramps ID is held by records of two or more kinds, and no kind was named.
+
+    ⚠️ **A subclass of ``UnknownKind`` on purpose**, so it is the same 400 with
+    the same error code and ``httpd._read`` needs no new branch. The refusal names
+    the kinds and says to pass ``kind``; answering with whichever kind was looked
+    up first would describe a record the caller may not have meant.
+
+    ⭐ Naming the kind of a PRIVATE record here reveals no more than that kind's
+    own lookup already reveals by design: a direct target is refused BY NAME.
+    """
+
+
 class TargetIsPrivate(ReadRefused):
     """The record carries Gramps' own ``priv`` flag, so it cannot be a target.
 
@@ -86,7 +99,13 @@ class Match:
 
     gramps_id: str
     display: str
-    detail: dict[str, Any] = field(default_factory=dict)
+    detail: dict[str, str | bool | Found] = field(default_factory=dict)
+    """⛔ **Plain JSON values or a nested ``Found``, never a Gramps object.**
+
+    ``httpd._respond`` hands the answer straight to ``json.dumps``, and Gramps'
+    getters return ``EventType``, ``Date``, ``NameType`` and ``EventRoleType``
+    objects. The accessor converts each one to ``str`` before it is put here, and
+    this annotation is what lets ``mypy`` catch the one that was not."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +132,26 @@ class Found:
     @property
     def capped(self) -> bool:
         return self.withheld > 0
+
+
+@dataclass(frozen=True)
+class Record:
+    """One record looked up by its Gramps ID: what it is, how the tree shows it, and its lists.
+
+    ⛔ **``found`` False carries nothing else.** *No such ID* is an ordinary
+    answer, distinct from a private record, which is refused by name instead.
+
+    ⚠️ **Every list in ``sections`` is a ``Found``**, so each carries its own
+    ``matched``, ``withheld`` and ``capped`` and went through ``bound`` -- the
+    same three bounds as every other read, one level down.
+    """
+
+    found: bool = False
+    kind: str = ""
+    gramps_id: str = ""
+    display: str = ""
+    detail: dict[str, str | bool] = field(default_factory=dict)
+    sections: tuple[tuple[str, Found], ...] = ()
 
 
 def require_term(text: Any) -> str:

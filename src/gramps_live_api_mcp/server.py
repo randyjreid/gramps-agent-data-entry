@@ -75,11 +75,12 @@ TOOL_NAMES = frozenset(
         "tree_totals",
         "tree_name",
         "changed_since",
+        "read_record",
     }
 )
 """The whole surface, and the tests assert the server's own answer equals this.
 
-⚠️ **It has been three, then five, and it is now sixteen**, and the number was
+⚠️ **It has been three, then five, then sixteen, and it is now seventeen**, and the number was
 never the invariant. What criterion 1 is actually about survives the note flow's
 retirement unchanged: the surface is asserted against what the server exposes
 rather than against a comment, and
@@ -338,6 +339,22 @@ CHANGED_SINCE_DESCRIPTION = (
     "events, places, sources, citations or notes. One collection per call, "
     "because a single sweep of all of them costs about three quarters of a "
     "second inside the Gramps main loop."
+)
+
+READ_RECORD_DESCRIPTION = (
+    "One record by its Gramps ID. A person: their names (primary and alternate, "
+    "with type), each of their events with their role, the event's citations and "
+    "the people and families on it, and their families. An event: type, date, "
+    "place, description, its participants with role, and its citations. Any "
+    "other ID (family, place, source, citation, note): that it exists, its kind, "
+    "and how the tree shows it. Private names, events, citations, participants "
+    "and families are left out of these lists and not counted. Not returned: a "
+    "person's own citations, notes and associations; use list_citations, "
+    "list_notes and list_associations. Use it to check an ID you were given or "
+    "guessed before relying on it. kind is optional; pass it (person, family, "
+    "event, place, source, citation or note) only if told the ID is held by two "
+    "kinds. An ID not in the tree answers found false. A private record is "
+    "refused by name. Every list is capped at 25 and says when it is."
 )
 
 PROPOSE_DOCUMENT_DESCRIPTION = """\
@@ -688,6 +705,9 @@ class Tools:
     def changed_since(self, since: str, kind: str = "people") -> dict[str, object]:
         return self._host("/find/changed", since=since, kind=kind)
 
+    def read_record(self, gramps_id: str, kind: str = "") -> dict[str, object]:
+        return self._host("/find/record", gramps_id=gramps_id, kind=kind)
+
 
 def build_server(tools: Tools) -> MCPServer:
     """Every tool, registered. **Nothing decides anything here.**
@@ -753,6 +773,10 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="changed_since", description=CHANGED_SINCE_DESCRIPTION)
     def changed_since(since: str, kind: str = "people") -> dict[str, object]:
         return tools.changed_since(since, kind)
+
+    @server.tool(name="read_record", description=READ_RECORD_DESCRIPTION)
+    def read_record(gramps_id: str, kind: str = "") -> dict[str, object]:
+        return tools.read_record(gramps_id, kind)
 
     @server.tool(name="propose_document", description=PROPOSE_DOCUMENT_DESCRIPTION)
     def propose_document(graph: dict[str, object]) -> dict[str, object]:

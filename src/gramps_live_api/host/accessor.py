@@ -533,7 +533,16 @@ def find_families(person_gramps_id: str) -> reads.Found:
         )
     if person is None:
         return reads.Found()
+    return _families_of(database, person)
 
+
+def _families_of(database: typing.Any, person: typing.Any) -> reads.Found:
+    """The families one PUBLIC person belongs to, as spouse or as child, bounded.
+
+    ⭐ **Moved here unchanged from ``find_families``**, so ``read_record`` gives a
+    person's families by the same code. The existing ``find_families`` tests are
+    what prove the move changed nothing.
+    """
     rows = []
     seen = set()
     for handle in [
@@ -938,6 +947,11 @@ def _by_gramps_id(database: typing.Any, kind: str, gramps_id: str) -> tuple[bool
         if kind == "citation":
             obj = database.get_citation_from_gramps_id(gramps_id)
             return obj is not None, _public(obj)
+        if kind == "note":
+            # ⭐ For ``read_record`` only. ``resolve_nodes`` never asks for a
+            # note, so the write path cannot reach this branch.
+            obj = database.get_note_from_gramps_id(gramps_id)
+            return obj is not None, _public(obj)
     except Exception:
         return False, None
     return False, None
@@ -1042,6 +1056,11 @@ def _display_of(database: typing.Any, kind: str, obj: typing.Any) -> str:
             if date is not None and not date.is_empty():
                 parts.append(str(date))
             return "  ".join(parts)
+        if kind == "note":
+            # ⭐ The same rendering ``list_notes`` gives: whitespace collapsed,
+            # cut at 200 characters. For ``read_record`` only.
+            text = " ".join((obj.get() or "").split())
+            return text[:200] + ("..." if len(text) > 200 else "")
     except Exception:
         # A display string is not worth failing a lookup over. The id resolved;
         # that is the load-bearing fact.
@@ -1306,7 +1325,16 @@ def list_citations(gramps_id: str, kind: str = "person") -> reads.Found:
         raise reads.TargetIsPrivate(f"{wanted} is marked private in this tree")
     if obj is None:
         return reads.Found()
+    return _citations_of(database, obj)
 
+
+def _citations_of(database: typing.Any, obj: typing.Any) -> reads.Found:
+    """The citations one PUBLIC record carries, each with its source if that is public.
+
+    ⭐ **Moved here unchanged from ``list_citations``**, so ``read_record`` lists
+    an event's citations by the same code. The existing ``list_citations`` tests
+    are what prove the move changed nothing.
+    """
     rows = []
     for handle in obj.get_citation_list():
         raw = database.get_citation_from_handle(handle)
@@ -1793,3 +1821,251 @@ def _event_display(event: typing.Any, place: str = "") -> str:
         return shown
     except Exception:
         return "(could not read the event)"
+
+
+RECORD_KINDS = ("person", "family", "event", "place", "source", "citation", "note")
+"""Every kind ``read_record`` will look an ID up under.
+
+⛔ **Pinned against ``_by_gramps_id``'s branches by test**, like ``NOTE_KINDS``
+and ``CITED_KINDS``. ⚠️ **The kind is never worked out from the ID's prefix.**
+Prefixes are a per-tree preference and imported records keep their imported
+IDs, so ``S0036`` is looked up under every kind rather than assumed a source."""
+
+
+@mainthread.on_main_thread
+def read_record(gramps_id: str, kind: str = "") -> reads.Record:
+    """One record by its Gramps ID: that it exists, what it is, and what it carries.
+
+    ⭐ **Use-derived, and the trigger has two names.** A guessed source ID could
+    not be checked at all, because every read needed a text term and
+    ``find_source`` matches titles. And removing duplicate residence events
+    needed, per event, its citations and who else is on it -- one
+    ``list_citations`` call per event, and no read at all for the participants.
+
+    ⛔ **Absent, private and ambiguous are three different answers.** No kind
+    holds the ID: ``found`` False. The one kind holding it marks it private:
+    refused BY NAME, ruling 1's second enforcement point. Two kinds hold it and
+    none was named: refused naming both, because answering with the first one
+    looked up describes a record the caller may not have meant.
+
+    ⚠️ **Direct lookups only, and nothing walks the tree.** Every fetch is a
+    ``get_*_from_gramps_id``, a ``get_*_from_handle`` or one
+    ``find_backlink_handles``; a test gives it a database whose ``iter_*``
+    methods raise. A person with fifteen events costs a few hundred keyed
+    lookups, which is what R8's accepted risk 4 allows one callback.
+    """
+    wanted = reads.require_term(gramps_id)
+    asked = str(kind or "")
+    if asked and asked not in RECORD_KINDS:
+        # ⛔ Refused rather than ignored. A misspelt kind silently widened to
+        # "every kind" is a different question from the one the caller asked.
+        raise reads.UnknownKind(
+            f"{asked!r} is not a kind of record this can look up. "
+            "Use one of: " + ", ".join(RECORD_KINDS) + ", or leave it empty."
+        )
+    if _DBSTATE is None:
+        return reads.Record()
+    database = _DBSTATE.db
+
+    held: list[tuple[str, typing.Any]] = []
+    for each in (asked,) if asked else RECORD_KINDS:
+        existed, obj = _by_gramps_id(database, each, wanted)
+        if existed:
+            held.append((each, obj))
+    if not held:
+        return reads.Record()
+    if len(held) > 1:
+        raise reads.AmbiguousId(
+            f"{wanted} is held by more than one kind of record: "
+            + ", ".join(each for each, _ in held)
+            + ". Pass kind to say which one you mean."
+        )
+    found_kind, obj = held[0]
+    if obj is None:
+        raise reads.TargetIsPrivate(f"{found_kind} {wanted} is marked private in this tree")
+    return _record_of(database, found_kind, obj)
+
+
+def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record:
+    """The answer for one PUBLIC record. A person and an event carry lists; the rest do not."""
+    gramps_id = str(obj.get_gramps_id())
+    display = _display_of(database, kind, obj)
+    if kind == "person":
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            sections=(
+                ("names", _names_of(obj)),
+                ("events", _person_events_of(database, obj)),
+                ("families", _families_of(database, obj)),
+            ),
+        )
+    if kind == "event":
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            detail=_event_detail(database, obj),
+            sections=(
+                ("participants", _participants_of(database, obj)),
+                ("citations", _citations_of(database, obj)),
+            ),
+        )
+    return reads.Record(found=True, kind=kind, gramps_id=gramps_id, display=display)
+
+
+def _text(value: typing.Any) -> str:
+    """A Gramps value as plain text, or ``""`` for none.
+
+    ⛔ **Every structured value is converted HERE, before it is put in an
+    answer**, never later: ``EventType``, ``NameType`` and ``EventRoleType`` are
+    objects, and ``httpd._respond`` hands the answer straight to ``json.dumps``.
+    """
+    return "" if value is None else str(value)
+
+
+def _names_of(person: typing.Any) -> reads.Found:
+    """A person's names, primary first and then the alternates, each with its type.
+
+    ⛔ **A private name is dropped and not counted**, through ``reads.bound``.
+    The record's own display still shows a private primary name as withheld,
+    as ``_display_of`` always has.
+    """
+    rows = []
+    first = True
+    for name in [person.get_primary_name(), *person.get_alternate_names()]:
+        # ⚠️ Set before the privacy check, so a private primary name does not
+        # promote the first alternate to "primary".
+        is_primary = first
+        first = False
+        if _public(name) is None:
+            continue
+        rows.append(
+            (
+                False,
+                reads.Match(
+                    "",
+                    _name_shown(name),
+                    {"type": _text(name.get_type()), "primary": is_primary},
+                ),
+            )
+        )
+    return reads.bound(rows)
+
+
+def _place_of(database: typing.Any, event: typing.Any) -> typing.Any:
+    """The event's place, or ``None`` when it has none or the place is private."""
+    handle = event.get_place_handle()
+    if not handle:
+        return None
+    return _public(database.get_place_from_handle(handle))
+
+
+def _place_name(place: typing.Any) -> str:
+    """A place's name as the event lines show it, or ``""`` for no public place."""
+    if place is None:
+        return ""
+    return str(place.get_name().get_value() or place.get_title() or "")
+
+
+def _event_detail(database: typing.Any, event: typing.Any) -> dict[str, str | bool]:
+    """An event's own fields, every one already plain text."""
+    place = _place_of(database, event)
+    date = event.get_date_object()
+    return {
+        "type": _text(event.get_type()),
+        "date": str(date) if date is not None and not date.is_empty() else "",
+        "description": str(event.get_description() or ""),
+        "place_id": str(place.get_gramps_id()) if place is not None else "",
+    }
+
+
+def _person_events_of(database: typing.Any, person: typing.Any) -> reads.Found:
+    """A person's events, each with this person's role, its citations and who is on it.
+
+    ⛔ **The reference, the event and the place are each gated**, as
+    ``list_events`` does. ⚠️ **One row per event**: a person pointing at one
+    event twice reports the first public reference's role.
+    """
+    rows = []
+    seen = set()
+    for ref in person.get_event_ref_list():
+        if _public(ref) is None:
+            continue
+        if ref.ref in seen:
+            continue
+        event = _public(database.get_event_from_handle(ref.ref))
+        if event is None:
+            continue
+        seen.add(ref.ref)
+        rows.append(
+            (
+                False,
+                reads.Match(
+                    str(event.get_gramps_id()),
+                    _event_display(event, _place_name(_place_of(database, event))),
+                    {
+                        "role": _text(ref.get_role()),
+                        "citations": _citations_of(database, event),
+                        "participants": _participants_of(database, event),
+                    },
+                ),
+            )
+        )
+    return reads.bound(rows)
+
+
+def _participants_of(database: typing.Any, event: typing.Any) -> reads.Found:
+    """The people and families on one event, each with their role.
+
+    ⭐ **Backlinks, not a sweep**: one ``find_backlink_handles`` reads Gramps' own
+    reference table, the same call ``find_orphans`` makes.
+
+    ⛔ **Dropped in two cases, and the second is the one a backlink hides.** The
+    person or family is private; or the ``EventRef`` joining them to the event
+    is private -- the same shape as ``_membership_is_public``, because the
+    backlink carries no reference and the private flag lives on the record's own
+    side. A record with no public reference to this event has no row.
+
+    ⚠️ **A failing backlink lookup raises rather than answering nobody.** An
+    empty list reads as *nobody else is on this event*, which is exactly the
+    answer a caller deletes a shared event on.
+    """
+    handle = event.get_handle()
+    rows = []
+    seen = set()
+    for class_name, other in database.find_backlink_handles(handle):
+        if (class_name, other) in seen:
+            continue
+        seen.add((class_name, other))
+        if class_name == "Person":
+            record = _public(database.get_person_from_handle(other))
+            what = "person"
+        elif class_name == "Family":
+            record = _public(database.get_family_from_handle(other))
+            what = "family"
+        else:
+            continue
+        if record is None:
+            continue
+        role = None
+        for ref in record.get_event_ref_list():
+            if _public(ref) is None:
+                continue
+            if ref.ref == handle:
+                role = _text(ref.get_role())
+                break
+        if role is None:
+            continue
+        shown = (
+            _person_display(record, database)
+            if what == "person"
+            else _family_display(database, record)
+        )
+        rows.append(
+            (False, reads.Match(str(record.get_gramps_id()), shown, {"kind": what, "role": role}))
+        )
+    return reads.bound(rows)
