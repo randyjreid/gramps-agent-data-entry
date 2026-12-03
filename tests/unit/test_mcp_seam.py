@@ -157,7 +157,7 @@ def _restore_urlopen() -> Any:
 
 # ---------------------------------------------------------------------------
 # Every live-read tool reaches its route, with its parameters
-# ⭐ All FIFTEEN of them, through the registered MCP wrappers -- not six,
+# ⭐ All SIXTEEN of them, through the registered MCP wrappers -- not six,
 #    and not by calling Tools directly. Both were true of the first version.
 # ---------------------------------------------------------------------------
 

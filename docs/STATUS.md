@@ -9,7 +9,7 @@ any of it — the rulings do that, and the README says how the thing works.
 
 ## What works today
 
-**Twenty MCP tools**, in two groups. The set is asserted in the tests against what the server
+**Twenty-one MCP tools**, in two groups. The set is asserted in the tests against what the server
 actually exposes, not against a comment.
 
 | Group | Count | The tools |
