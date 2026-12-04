@@ -999,6 +999,8 @@ def _edit_states(
         record = targets.get(local)
         if record is None:
             continue
+        if edit["field"] in document.LINK_FIELDS:
+            continue
         kind = document.EDIT_FIELDS[str(edit["field"])]
         if kind == "event":
             gramps_id = str(edit["gramps_id"])

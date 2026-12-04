@@ -338,6 +338,23 @@ def place_not_editable(gramps_id: str) -> str:
     return f"place on {gramps_id}: this event's place cannot be edited"
 
 
+LINK_FIELDS: dict[str, str] = dict(
+    share_event="person",
+)
+"""PROBE: the sibling table (plan G4, OQ-1)."""
+
+LINK_KEYS: dict[str, frozenset[str]] = dict(
+    share_event=frozenset({"id", "gramps_id", "field", "event", "role"}),
+)
+
+
+def field_kind(field_name: Any) -> str | None:
+    """The kind of record an edit's field changes, from EITHER table, or ``None``."""
+    if not isinstance(field_name, str):
+        return None
+    return EDIT_FIELDS.get(field_name) or LINK_FIELDS.get(field_name)
+
+
 ADD_NAME = "add_alternate_name"
 REMOVE_NAME = "remove_alternate_name"
 
@@ -721,7 +738,7 @@ def edit_targets(graph: Graph) -> tuple[Requested, ...]:
     target is refused by name and a missing one reported missing, for free.
     """
     return tuple(
-        Requested(str(edit["id"]), str(edit["gramps_id"]), EDIT_FIELDS[str(edit["field"])])
+        Requested(str(edit["id"]), str(edit["gramps_id"]), str(field_kind(edit["field"])))
         for edit in graph.edits
     )
 
@@ -1692,6 +1709,12 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 + "."
             )
         field_name = edit["field"]
+        if isinstance(field_name, str) and field_name in LINK_FIELDS:
+            allowed_links = set(LINK_KEYS[field_name])
+            unknown_links = sorted(key for key in edit if key not in allowed_links)
+            if unknown_links:
+                raise GraphInvalid(f"{where} carries {unknown_links}")
+            continue
         if not isinstance(field_name, str) or field_name not in EDIT_FIELDS:
             raise GraphInvalid(
                 f"{where} asks to change the field {field_name!r}, which is not one an "
@@ -2432,7 +2455,7 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
         # under one heading, the person's, and the owner approved what read as
         # a person edit while the writer changed the event.
         def record_of(edit: dict[str, Any]) -> tuple[str, str]:
-            return EDIT_FIELDS.get(str(edit.get("field")), ""), str(edit.get("gramps_id"))
+            return field_kind(edit.get("field")) or "", str(edit.get("gramps_id"))
 
         order = list(dict.fromkeys(record_of(edit) for edit in graph.edits))
         shared_ids = {
@@ -2939,7 +2962,7 @@ def caller_preview(graph: Graph) -> str:
     if graph.edits:
         out.append("EDITING EXISTING RECORDS")
         for edit in graph.edits:
-            kind = EDIT_FIELDS.get(str(edit.get("field")), "record")
+            kind = field_kind(edit.get("field")) or "record"
             line = _caller_edit_line(edit)
             if edit.get("field") == PREPEND:
                 # ⭐ The new text, one line per line: the agent sent it, so it is
