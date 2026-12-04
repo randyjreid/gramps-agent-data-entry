@@ -336,3 +336,75 @@ def test_document_status_is_registered_with_its_description(tmp_path: Path) -> N
     assert tool.description == mcp_server.DOCUMENT_STATUS_DESCRIPTION
     assert len(mcp_server.DOCUMENT_STATUS_DESCRIPTION) <= mcp_server.DESCRIPTION_BUDGET
     assert "document_status reports it afterwards" in mcp_server.APPROVE_DOCUMENT_DESCRIPTION
+
+
+# ---------------------------------------------------------------------------
+# BR-3 (plan C2): ``edited`` through the same /visible gate, and ONLY when the
+# write edited something, so every existing answer is unchanged.
+# ---------------------------------------------------------------------------
+
+
+def _edited(tmp_path: Path, host: Host | None) -> tuple[Any, Path]:
+    tools, tree, state = _tools(tmp_path, host)
+    _store(tree, ".claimed.json")
+    _journal(
+        tree,
+        created={},
+        attached_to_existing={},
+        edited_existing={"people": ["I9001", "I9002"]},
+        commits=1,
+    )
+    _ended(
+        state,
+        state="written",
+        journal=f"20261202T000000Z-abcd1234-{ID}-document",
+        journal_completed=True,
+        tree=str(tree),
+    )
+    return tools, tree
+
+
+def test_br3_edited_passes_the_privacy_check(tmp_path: Path) -> None:
+    def visible(body: dict[str, Any]) -> dict[str, Any]:
+        # I9002 has since been marked private, so the host leaves it out.
+        return {"ok": True, "ids": {"person": ["I9001"]}}
+
+    host = Host(**{"/document/progress": {"ok": True, "progress": None}, "/visible": visible})
+    tools, _ = _edited(tmp_path, host)
+
+    answer = tools.document_status(ID)
+    assert answer["state"] == "written"
+    assert answer["edited"] == {"people": ["I9001"]}
+    assert "I9002" not in json.dumps(answer)
+
+
+def test_br3_no_check_means_no_edited_ids(tmp_path: Path) -> None:
+    tools, _ = _edited(tmp_path, None)
+    answer = tools.document_status(ID)
+    assert answer["state"] == "written" and answer["edited"] is None
+
+
+def test_br3_a_proposal_without_edits_carries_no_edited_key(tmp_path: Path) -> None:
+    def visible(body: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "ids": {"person": ["I9001"], "citation": ["C9001"]}}
+
+    host = Host(**{"/document/progress": {"ok": True, "progress": None}, "/visible": visible})
+    tools, _ = _written(tmp_path, host)
+    assert "edited" not in tools.document_status(ID)
+
+
+def test_br3_a_state_that_is_not_a_write_carries_no_edited_key(tmp_path: Path) -> None:
+    tools, tree, state = _tools(tmp_path, None)
+    _store(tree, ".claimed.json")
+    _ended(state, state="refused", reason="stale")
+    assert "edited" not in tools.document_status(ID)
+
+
+def test_r1_the_STALE_reason_reads_back_through_document_status(tmp_path: Path) -> None:
+    """/code-review r1: the declared constant round-trips, with its detail."""
+    tools, tree, state = _tools(tmp_path, None)
+    _store(tree, ".claimed.json")
+    _ended(state, state="refused", reason=outcomes.STALE, detail="edit 'x1' (given on I0001)")
+    answer = tools.document_status(ID)
+    assert answer["state"] == "refused" and answer["reason"] == "stale" == outcomes.STALE
+    assert answer["detail"] == "edit 'x1' (given on I0001)"

@@ -69,6 +69,8 @@ END_NOT_RECORDED = "end-not-recorded"
 NOT_HANDLED = "claimed-not-handled"
 COMMITS_NOT_RECORDED = "commits-not-recorded"
 JOURNAL_NOT_FOUND = "journal-not-found"
+STALE = "stale"
+"""An edit's expectation about the tree failed after the dialog (C2 PR 1)."""
 
 DIRECTORY = "outcomes"
 """Under the host's state directory. ⚠️ Not inside the tree: an ended record
@@ -206,9 +208,19 @@ def journal_stem(stamp: str, suffix: str, proposal_id: str | None) -> str:
     return f"{stamp}-{suffix}-{proposal_id}{JOURNAL_SUFFIX}"
 
 
-JOURNAL_FIELDS = ("write_confirmed", "created", "attached_to_existing", "commits", "tree")
+JOURNAL_FIELDS = (
+    "write_confirmed",
+    "created",
+    "attached_to_existing",
+    "commits",
+    "tree",
+    "edited_existing",
+)
 """⛔ The only fields the reader takes from a journal. The graph and the preview
-it also holds are the owner's data and are never read here."""
+it also holds are the owner's data and are never read here.
+
+⭐ ``edited_existing`` names the records an edit changed (plan C2). A journal
+written for a proposal without edits has none, and it reads as nothing."""
 
 
 def find_journals(
@@ -216,7 +228,7 @@ def find_journals(
 ) -> list[tuple[str, dict[str, Any]]]:
     """Every journal for ``proposal_id`` under each tree's undo directory.
 
-    Returns ``(file name, the five fields)``. ⛔ A file must CARRY the id, not
+    Returns ``(file name, the JOURNAL_FIELDS)``. ⛔ A file must CARRY the id, not
     merely be named for it. Unreadable files are skipped: they are not this
     proposal's as far as anything here can prove, and the intent rule below is
     what keeps a lost file from reading as success.
@@ -354,15 +366,18 @@ def decide(
         states: list[str | None] = [state_for(j.get("commits")) for j in completed]
         created: dict[str, list[str]] = {}
         attached: dict[str, list[str]] = {}
+        edited: dict[str, list[str]] = {}
         trees: list[str] = []
         for journal in completed:
             _merge(created, _ids(journal.get("created")))
             _merge(attached, _ids(journal.get("attached_to_existing")))
+            _merge(edited, _ids(journal.get("edited_existing")))
             trees.append(str(journal.get("tree") or ""))
         if covered and ended is not None:
             states.append(state_for(ended.get("commits")))
             _merge(created, _ids(ended.get("created")))
             _merge(attached, _ids(ended.get("attached")))
+            _merge(edited, _ids(ended.get("edited")))
             trees.append(str(ended.get("tree") or ""))
         if any(state is None for state in states):
             answer.update(state=UNKNOWN, reason=COMMITS_NOT_RECORDED)
@@ -370,6 +385,10 @@ def decide(
         answer["state"] = WRITTEN if WRITTEN in states else UNCHANGED
         answer["created"] = created
         answer["attached"] = attached
+        # ⛔ BR-3: ``edited`` only when a write edited something, so every answer
+        # for a proposal without edits is exactly what it was.
+        if edited:
+            answer["edited"] = edited
         answer["trees"] = [tree for tree in dict.fromkeys(trees) if tree]
         if covered:
             answer["journal_completed"] = False

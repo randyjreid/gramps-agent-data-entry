@@ -205,7 +205,9 @@ def _present(dbstate, uistate, graph, proposal_id=None):
     try:
         import gramps_live_api_writer as writer
 
-        parsed = document.parse(graph)
+        # ⛔ ``bound=True``: the stored graph, so every removal carries the
+        # server's ``matched`` (plan C2).
+        parsed = document.parse(graph, bound=True)
 
         # ⭐ The names in the dialog are read from the TREE, not from the graph.
         # If the model picked the wrong Gramps ID the owner sees the wrong
@@ -214,7 +216,12 @@ def _present(dbstate, uistate, graph, proposal_id=None):
         # adjacent to the rendering it feeds.
         from gramps_live_api.host import accessor
 
-        resolution = accessor.resolve_nodes(graph)
+        # ⚠️ The keyword is passed only for a graph with edits, so a graph
+        # without them makes the exact call it always made.
+        if parsed.edits:
+            resolution = accessor.resolve_nodes(graph, bound=True)
+        else:
+            resolution = accessor.resolve_nodes(graph)
         # ⛔ ``refusal()`` and not ``missing``. This re-resolve happens AFTER the
         # route's, so a target can have become private in between -- and checking
         # ``missing`` alone reported it as absent, losing ruling 1's second
@@ -521,7 +528,16 @@ def _outcome_recorder(proposal_id, note):
 
 
 def _record_intent(
-    document, outcome, parsed, approved, taken, totals, note, proposal_id=None, record=None
+    document,
+    outcome,
+    parsed,
+    approved,
+    taken,
+    totals,
+    note,
+    proposal_id=None,
+    record=None,
+    edits=None,
 ):
     """Write the backup mapping BEFORE the transaction. ``None`` means refuse.
 
@@ -557,6 +573,9 @@ def _record_intent(
             backup_path=taken.path or "",
             backup_utc=taken.taken_utc,
             totals_before=totals,
+            # ⭐ The before-values, durable BEFORE the transaction (plan C2, A4's
+            # shape). ``None`` for a graph with no edits writes no key at all.
+            edits=edits,
         )
         intent["write_confirmed"] = False
         if proposal_id is not None:
@@ -798,6 +817,23 @@ def _write_after_backup(
             record("refused", "tree-changed")
             return False
 
+        # ⭐ Edits: read the before-values and re-check every ``was`` and every
+        # removal's digest, AFTER the dialog and still before the write (plan C2,
+        # step 4). A second line behind the re-resolve: the dialog is modal and
+        # ``_IN_FLIGHT`` refuses another proposal while it is open. ⛔ A stale
+        # edit refuses here, pre-write, so the ``finally`` discards the backup.
+        # Only for a graph with edits: every other graph takes the exact path
+        # it always took.
+        befores = None
+        if parsed.edits:
+            try:
+                befores = writer.edit_befores(dbstate, graph)
+            except writer.StaleEdit as stale:
+                note("ERROR", "document: refused after the dialog: " + str(stale))
+                record("refused", outcomes.STALE, detail=str(stale))
+                writer.tell(uistate, "Nothing was written", str(stale))
+                return False
+
         approved = document.preview(parsed, resolution)
 
         # ⛔ THE BACKUP MAPPING IS WRITTEN BEFORE THE TRANSACTION, and a failure
@@ -823,6 +859,7 @@ def _write_after_backup(
             note,
             proposal_id=record.proposal_id,
             record=record,
+            edits=befores,
         )
         if intent is None:
             # ⛔ No record here: ``_record_intent`` recorded E10 itself, because
@@ -846,6 +883,11 @@ def _write_after_backup(
         # cannot do it: importing the host package would make it host code and
         # forbid it the database access it exists for.
         summary = document.summarise_created(result["created"])
+        # ⭐ What the write EDITED, by the same rule: summarised from the result.
+        # Absent for a graph with no edits, so the summary is what it always was.
+        edited_summary = document.summarise_edited(result.get("edited") or {})
+        if edited_summary:
+            summary = summary + "; " + edited_summary
         note("INFO", "document: wrote " + summary)
 
         # ⛔ Journal it. Gramps' own undo is a process-local list discarded on
@@ -880,6 +922,8 @@ def _write_after_backup(
                 backup_path=taken.path or "",
                 backup_utc=taken.taken_utc,
                 totals_before=totals,
+                edited=result.get("edited"),
+                edits=result.get("edits"),
             )
             completed["commits"] = commits
             if record.proposal_id is not None:
@@ -917,6 +961,9 @@ def _write_after_backup(
         # in ``tell`` cannot lose it. ``journal`` names the stem this record
         # covers, so an intent left behind by a failed completion is covered by
         # THIS record and no other (BQ-1). ``tree`` stays on disk only.
+        # ⭐ ``edited`` rides on the ended record only when the write edited
+        # something, so every other ended record is exactly what it was.
+        edited_fields = {"edited": result["edited"]} if result.get("edited") else {}
         record(
             outcomes.state_for(commits),
             created=result["created"],
@@ -925,6 +972,7 @@ def _write_after_backup(
             journal_completed=journal_completed,
             journal=stem,
             tree=outcome.message,
+            **edited_fields,
         )
 
         writer.tell(

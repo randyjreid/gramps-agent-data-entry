@@ -429,7 +429,9 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
-            graph = document.parse(body)
+            # ⛔ ``bound=True``: this is the STORED graph, so every removal must
+            # carry the server's ``matched`` (plan C2).
+            graph = document.parse(body, bound=True)
         except document.GraphInvalid as refusal:
             self._respond(
                 HTTPStatus.BAD_REQUEST,
@@ -493,9 +495,31 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        # ⭐ The edit verdicts, only for a graph that carries edits, so every
+        # existing answer is unchanged (plan C2). ``unappliable`` is each refused
+        # edit's reason; ``matched`` is the digest of each name a removal matched,
+        # which the proposing tool writes into the stored graph. ⛔ Nothing here
+        # names a reference or a private value: reasons and digests only.
+        edit_answer: dict[str, Any] = {}
+        if graph.edits:
+            edit_answer = {
+                "unappliable": [
+                    # ⚠️ The AGENT-facing reasons, which may name the tree's
+                    # current value; the plugin's record and log never do.
+                    {"id": local, "reason": reason}
+                    for local, reason in resolution.unappliable_for_agent
+                ],
+                "matched": [
+                    {"id": state.local_id, "digest": state.matched}
+                    for state in resolution.edits
+                    if state.matched and not state.problem
+                ],
+            }
+
         self._respond(
             HTTPStatus.OK,
             {
+                **edit_answer,
                 "ok": True,
                 "nodes": [
                     {

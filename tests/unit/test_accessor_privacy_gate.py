@@ -200,7 +200,7 @@ def test_every_reference_is_gated_before_it_is_followed() -> None:
     )
 
 
-NAME_READERS = {"_name_spellings", "_name_shown"}
+NAME_READERS = {"_name_spellings", "_name_shown", "_name_fields"}
 """The only functions allowed to take a ``Name`` apart. Both gate it first."""
 
 NAME_METHODS = {"get_first_name", "get_surname", "get_surname_list"}

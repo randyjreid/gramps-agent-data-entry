@@ -26,11 +26,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import string
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from gramps_live_api.core import render_guard
+from gramps_live_api.core._name_types import ACCEPTED_NAME_TYPES
 from gramps_live_api.core._note_types import ACCEPTED_NOTE_TYPES
 from gramps_live_api.core._place_types import ACCEPTED_PLACE_TYPES
 from gramps_live_api.host import paths
@@ -66,6 +69,15 @@ less ``CUSTOM`` and ``UNKNOWN``, which is the list Gramps offers wherever a
 place's type is edited. An unknown word is refused by name, as for note types,
 rather than becoming a custom type nobody was told about. ⚠️ **No default:** a
 place with no ``type`` is written exactly as before this key existed, untyped.
+"""
+
+NAME_TYPES: frozenset[str] = ACCEPTED_NAME_TYPES
+"""⛔ What an added or removed alternate name's ``type`` may be. **The frozen table itself.**
+
+Derived from the installed Gramps' own ``NameType``: the rows of ``_DATAMAP``
+less ``CUSTOM`` and ``UNKNOWN``, spelled as the English KEY (``Also Known As``),
+which is what ``read_record`` shows as ``type_key`` (plan C2, OQ-10). A test
+asserts the identity rather than the equality, as for ``NOTE_TYPES``.
 """
 
 DEFAULT_NOTE_TYPE = "transcript"
@@ -241,22 +253,85 @@ IGNORED_WHEN_ATTACHING = (
 """Fields that describe an object, and are therefore NOT applied to one that
 already exists.
 
-⛔ **Nothing already in the tree is ever modified.** An existing object is only
-ever attached to. If a graph carries both a ``gramps_id`` and a name, the name is
-**dropped and reported in the dialog** rather than written over what Gramps
-holds -- overwriting a recorded birth year with a model's reading of a smudged
-page is exactly the failure this rule exists to prevent.
+⛔ **An ATTACHED node never modifies its record; its describing fields are
+dropped and shown as dropped.** If a graph carries both a ``gramps_id`` and a
+name, the name is **dropped and reported in the dialog** rather than written
+over what Gramps holds.
 
-**A diff is a different problem and needs its own ruling.** This is addition."""
+⭐ **This drop is what makes an edit explicit (E1).** A change to an existing
+record is expressed only in ``edits``, which names the field and carries the
+value expected now. Inferring a change from a describing field would overwrite a
+recorded birth year with a model's reading of a smudged page. Editing existing
+records is not licence to remove this drop: it is what keeps ``edits`` the only
+door."""
 
 
-CITATION_TARGET_KINDS = ("person", "place", "event", "family")
+CITATION_TARGET_KINDS = ("person", "place", "event", "family", "name")
 """⛔ The kinds a citation's ``attach_to`` may name: the ones that can HOLD a citation.
 
 ⚠️ **Not every kind in the graph.** In Gramps 6.0.8 ``Citation`` and ``Source``
 inherit ``IndirectCitationBase``, which has no ``add_citation``, so an edge onto
 either is shown in the dialog and silently never written. ``parse`` refuses it.
-A note's ``attach_to`` is a different question and is not constrained by this."""
+A note's ``attach_to`` is a different question and is not constrained by this.
+
+⭐ **``name`` is an ADDED alternate name**: the local id of an
+``add_alternate_name`` edit (plan C2, OQ-3). A Gramps ``Name`` holds citations,
+measured on 6.0.8. No other edit can be cited, and ``parse`` says so by name."""
+
+
+# ⚠️ Keyword arguments, never JSON-shaped literals, for the three tables below:
+# ``pii_guard``'s P2 density property scores "given"/"surname" key-value pairs,
+# and this file sits next to GROUPS, which already carries several.
+EDIT_FIELDS: dict[str, str] = dict(
+    given="person",
+    surname="person",
+    add_alternate_name="person",
+    remove_alternate_name="person",
+)
+"""⭐ **The ONE declaration of which fields an edit may change**, and the kind of
+record each field belongs to (plan C2).
+
+⛔ **The field decides the kind**, so a Gramps ID in an edit can never be
+ambiguous between kinds. A field not declared here is refused by name, listing
+these. PR 2 adds the event and note fields here and nowhere else."""
+
+SCALAR_EDIT_FIELDS: tuple[str, ...] = ("given", "surname")
+"""The fields that carry ``was`` and ``now``: one value replaced by another."""
+
+ADD_NAME = "add_alternate_name"
+REMOVE_NAME = "remove_alternate_name"
+
+_SCALAR_KEYS = frozenset({"id", "gramps_id", "field", "was", "now"})
+_NAME_KEYS = frozenset({"id", "gramps_id", "field", "given", "surname", "type"})
+
+EDIT_KEYS: dict[str, frozenset[str]] = dict(
+    given=_SCALAR_KEYS,
+    surname=_SCALAR_KEYS,
+    add_alternate_name=_NAME_KEYS,
+    remove_alternate_name=_NAME_KEYS,
+)
+"""⛔ **Exactly the keys each field's edit accepts, as the AGENT sends it.** The
+``NODE_KEYS`` doctrine: anything else is refused by name, and a missing key is
+refused rather than read as empty. A removal's ``matched`` is never the agent's;
+see ``MATCHED``."""
+
+MATCHED = "matched"
+"""⛔ The server's digest of the whole ``Name`` a removal matched at proposal.
+
+Refused by name in the agent's graph (``parse`` unbound) and REQUIRED in the
+stored graph (``parse(bound=True)``), so the name removed at approval is the one
+the proposal saw (plan C2, review r3 finding 1 and r4 finding 2)."""
+
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+EDIT_LABELS: dict[str, str] = dict(given="given name", surname="surname")
+"""How a scalar field is named in the dialog and the caller's preview."""
+
+WRITE_WHITESPACE = string.whitespace
+"""⛔ Rule W's definition: what ``textwrap`` collapses (plan C2).
+
+A written value with a run of these, or one at either end, would render in the
+dialog differently from what is stored, so the dialog would not show the write."""
 
 
 @dataclass(frozen=True)
@@ -334,12 +409,59 @@ class Resolved:
     duplicate, and a census disagreeing with the tree about a year is two sources
     disagreeing -- the owner's research, not the tool's verdict."""
 
+    purpose: str = "attach"
+    """``"attach"`` for a node, ``"edit"`` for the record an edit changes.
+
+    ⛔ **ATTACHING TO EXISTING lists only ``"attach"``.** An edit's target is
+    resolved by the same lookup, which is what refuses a private or missing one
+    by name, and is shown under EDITING EXISTING instead."""
+
+
+@dataclass(frozen=True)
+class EditState:
+    """What the TREE says about one edit, read by the accessor (plan C2).
+
+    ⭐ **``before`` is the tree form, rendered, and the dialog shows it** -- never
+    the graph's ``was``, which is the agent's claim about the tree.
+    """
+
+    local_id: str
+    gramps_id: str
+    field: str
+    before: str = ""
+    problem: str | None = None
+    """Why this edit cannot be applied to the tree as it is now, or ``None``.
+
+    ⛔ **Never a value: edit field and Gramps ID only.** It reaches the ended
+    record and ``host.log`` through ``Resolution.refusal``, and those hold no
+    tree data beyond Gramps IDs (C2 PR 1, /code-review r1)."""
+
+    current: str | None = None
+    """For a stale ``given`` or ``surname``: the value the tree holds now.
+
+    ⚠️ **For the AGENT only**, through ``Resolution.unappliable_for_agent`` and
+    ``/resolve``. The target already passed the privacy gate, so it is a value
+    ``read_record`` returns; it is never stored or logged."""
+
+    matched: str = ""
+    """For a removal: the digest of the whole ``Name`` it matched."""
+
+    index: int | None = None
+    """For a removal: that name's position in the alternate-name list."""
+
+    references: tuple[str, ...] = ()
+    """For a removal: its citations and notes, each a public Gramps ID or the
+    withheld marker. ⛔ Never a private ID (review r4 finding 3)."""
+
 
 @dataclass(frozen=True)
 class Resolution:
     """Every requested node, looked up."""
 
     nodes: tuple[Resolved, ...] = ()
+
+    edits: tuple[EditState, ...] = ()
+    """One per edit, in graph order. Empty for a graph with no ``edits``."""
 
     unparseable_dates: tuple[str, ...] = ()
     """Local ids of events whose ``date`` **Gramps' own parser cannot read.**
@@ -424,14 +546,59 @@ class Resolution:
                 f"these Gramps IDs are not in the open tree: {named}. "
                 "Nothing was written and no dialog was shown. " + how_to_resolve_them()
             )
+        # ⛔ **Edit problems after private and missing, before already-cited**
+        # (plan C2): an edit on a record that is not there is reported as
+        # missing, never as stale.
+        if self.unappliable:
+            return unappliable_message(self.unappliable)
         # ⛔ **After private and missing**, so neither is reported as something
         # milder: a citation that does not resolve cannot be "already cited".
         if self.already_cited:
             return already_cited_message(self.already_cited)
         return None
 
+    @property
+    def unappliable(self) -> tuple[tuple[str, str], ...]:
+        """``(edit id, reason)`` for every edit the tree refuses. ⛔ Value-free.
+
+        This is what ``refusal()`` uses, so the plugin's ended record and log
+        carry no tree value.
+        """
+        return tuple((edit.local_id, edit.problem) for edit in self.edits if edit.problem)
+
+    @property
+    def unappliable_for_agent(self) -> tuple[tuple[str, str], ...]:
+        """``unappliable`` with the tree's current value named where one applies.
+
+        ⚠️ **Agent-facing only**: ``/resolve`` answers with this, and
+        ``propose_edit`` refuses with it, so the agent can correct ``was`` in one
+        step (plan E3). Never stored, never logged.
+        """
+        return tuple(
+            (
+                edit.local_id,
+                edit.problem
+                + (f" -- the tree holds {edit.current!r}" if edit.current is not None else ""),
+            )
+            for edit in self.edits
+            if edit.problem
+        )
+
     def by_local_id(self) -> dict[str, Resolved]:
         return {node.local_id: node for node in self.nodes}
+
+    def edit_states(self) -> dict[str, EditState]:
+        return {edit.local_id: edit for edit in self.edits}
+
+
+def unappliable_message(pairs: Sequence[tuple[str, str]]) -> str:
+    """⛔ The refusal for edits the tree refuses. **ONE copy**, proposal and approval."""
+    named = "; ".join(f"{local}: {reason}" for local, reason in pairs)
+    return (
+        f"these edits cannot be applied to the tree as it is now -- {named}. "
+        "Nothing was written. Read the record again with read_record and propose "
+        "again with the values it shows."
+    )
 
 
 def already_cited_message(pairs: Sequence[tuple[str, str]]) -> str:
@@ -472,6 +639,18 @@ def requested(graph: Graph) -> tuple[Requested, ...]:
     return tuple(out)
 
 
+def edit_targets(graph: Graph) -> tuple[Requested, ...]:
+    """The record every edit changes, as ``Requested(edit id, Gramps ID, kind)``.
+
+    ⭐ **Resolved by the same lookup as a node** (plan C2, ruling 1), so a private
+    target is refused by name and a missing one reported missing, for free.
+    """
+    return tuple(
+        Requested(str(edit["id"]), str(edit["gramps_id"]), EDIT_FIELDS[str(edit["field"])])
+        for edit in graph.edits
+    )
+
+
 def _entries(graph: Graph, group: str) -> tuple[dict[str, Any], ...]:
     """The nodes in one group, as a sequence whatever its shape.
 
@@ -510,6 +689,12 @@ class Graph:
     families: tuple[dict[str, Any], ...] = ()
     notes: tuple[dict[str, Any], ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
+    edits: tuple[dict[str, Any], ...] = ()
+    """Changes to records already in the tree, one field each (plan C2).
+
+    ⛔ **Operations, not nodes.** They never go through ``requested``,
+    ``_claim_the_record`` or ``ATTACHABLE``; ``edit_targets`` names what they
+    change."""
 
     def as_dict(self) -> dict[str, Any]:
         """The graph as it arrived, for storing and for handing to the writer."""
@@ -809,13 +994,19 @@ def _claim_the_record(
     claimed[key] = local
 
 
-def parse(body: Any, *, writes: bool = True) -> Graph:
+def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     """Validate a graph, or refuse it saying which part is wrong.
 
     ⚠️ **Every reference is checked here, before the transaction opens.** A local
     id that resolves to nothing is a caller error, and finding it half way
     through a write means an aborted transaction and a message from Gramps rather
     than a message from us.
+
+    ⛔ **``bound`` names which of the two edit shapes this is** (plan C2, review r4
+    finding 2). Unbound, the default, is the AGENT's graph: a removal carrying
+    ``matched`` is refused, because only the server sets it. Bound is the STORED
+    graph: every removal must carry ``matched``. A graph with no removal parses
+    the same either way.
     """
     if isinstance(body, (bytes, bytearray)):
         if len(body) > MAX_GRAPH_BYTES:
@@ -831,7 +1022,9 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
     # ⛔ **An unknown top-level key drops a WHOLE GROUP in silence**, which is the
     # worst version of this: ``peple`` or ``event`` costs every node in it, and
     # the preview is entirely consistent about the nodes that survived.
-    unknown_groups = sorted(key for key in body if key not in GROUPS)
+    # ⭐ ``edits`` is the one top-level key that is not a node group (plan C2):
+    # operations on records already in the tree, with their own key table.
+    unknown_groups = sorted(key for key in body if key not in GROUPS and key != "edits")
     if unknown_groups:
         raise GraphInvalid(
             "the graph carries "
@@ -849,6 +1042,7 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
     citations = _sequence(body, "citations")
     families = _sequence(body, "families")
     notes = _sequence(body, "notes")
+    edits = _sequence(body, "edits")
 
     source = body.get("source")
     if source is not None and not isinstance(source, dict):
@@ -940,6 +1134,21 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
         # ever grows one -- inherits the rule instead of needing to be
         # remembered.
         _claim_the_record(seen_gramps, "source", "source", source_id, source)
+
+    # ⭐ **An edit's id lives in the graph's ONE local-id namespace** (plan C2),
+    # so a citation can name an added alternate name and a collision with a node
+    # is refused like any other. Registered here, before any edge is checked;
+    # the edit's own fields are checked after the structural refusals below.
+    for index, edit in enumerate(edits):
+        local = edit.get("id")
+        if not local:
+            raise GraphInvalid(f"edits[{index}] needs an 'id', like every other entry")
+        if not isinstance(local, str):
+            raise GraphInvalid(f"the id {local!r} in 'edits' must be a string")
+        if local in known:
+            raise GraphInvalid(f"the local id {local!r} is used more than once")
+        known.add(local)
+        kind_of[local] = "name" if edit.get("field") == ADD_NAME else "edit"
 
     def check(where: str, referenced: Any, *, must_be: str | None = None) -> None:
         """A reference must exist, and where the writer needs one kind, BE it.
@@ -1091,6 +1300,16 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
             # so an edge the preview showed is never written. Refused here so the
             # dialog cannot promise it.
             target_kind = kind_of.get(target)
+            # ⛔ **An edit other than an added alternate name holds nothing to
+            # cite** (plan C2, OQ-3): a changed given name or surname belongs to
+            # the primary name, and a removed name is leaving the record.
+            if target_kind == "edit":
+                raise GraphInvalid(
+                    f"citation {citation.get('id')!r} attaches to {target!r}, which is "
+                    "an edit to an existing record. Only an 'add_alternate_name' edit "
+                    "can be cited, by putting its id in 'attach_to'; to cite the "
+                    "person, name the person."
+                )
             if target_kind not in CITATION_TARGET_KINDS:
                 raise GraphInvalid(
                     f"citation {citation.get('id')!r} attaches to {target!r}, which "
@@ -1163,6 +1382,14 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
     for note in notes:
         for target in note.get("attach_to") or []:
             check("a note", target)
+            # ⛔ A note on an edit has no record to land on that the dialog
+            # could name (plan C2): refused by name rather than dropped.
+            if kind_of.get(target) in ("edit", "name"):
+                raise GraphInvalid(
+                    f"a note attaches to {target!r}, which is an edit to an existing "
+                    "record. A note cannot be attached to an edit; attach it to the "
+                    "person instead."
+                )
 
     # ⛔ A ``gramps_id`` on a kind that is always created would be silently
     # ignored, and a field that is silently ignored is a field somebody relies
@@ -1269,6 +1496,11 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
                 "it an 'attach_to', or leave it out."
             )
 
+    # ⛔ **The edits, after the structural refusals and before the
+    # committed-change rule** (plan C2): specific before general.
+    _check_edits(edits, bound=bound)
+    _check_name_targets(citations, people, edits, kind_of)
+
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
     #
     # ⚠️ Checked first, it reported *nothing to write* for a graph whose real
@@ -1294,16 +1526,21 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
     # bolt on an unrelated person -- who then appeared in the approval dialog,
     # putting a record in front of the owner that had nothing to do with the
     # proposal.
-    if writes and not _writes_anything(
-        (
-            ("people", people),
-            ("places", places),
-            ("events", events),
-            ("citations", citations),
-            ("families", families),
-            ("notes", notes),
-        ),
-        source if isinstance(source, dict) else None,
+    # ⭐ A non-empty ``edits`` is a committed change by itself (plan C2).
+    if (
+        writes
+        and not edits
+        and not _writes_anything(
+            (
+                ("people", people),
+                ("places", places),
+                ("events", events),
+                ("citations", citations),
+                ("families", families),
+                ("notes", notes),
+            ),
+            source if isinstance(source, dict) else None,
+        )
     ):
         raise GraphInvalid(
             "this graph would not change the tree. Every node it names already "
@@ -1322,7 +1559,201 @@ def parse(body: Any, *, writes: bool = True) -> Graph:
         families=families,
         notes=notes,
         raw=body,
+        edits=edits,
     )
+
+
+def _edit_where(index: int, edit: dict[str, Any]) -> str:
+    named = edit.get("id")
+    return f"edits[{index}]" + (f" (id {named!r})" if isinstance(named, str) and named else "")
+
+
+def _written_whitespace(value: str) -> str | None:
+    """⛔ Rule W: why ``value`` would not render as written, or ``None``.
+
+    A run of ``string.whitespace``, or one at either end, is what ``textwrap``
+    collapses or strips, so the dialog would show a value the tree does not get.
+    """
+    for character in WRITE_WHITESPACE:
+        if character != " " and character in value:
+            return f"contains the control whitespace {character!r}"
+    if value != value.strip(" "):
+        return "begins or ends with a space"
+    if "  " in value:
+        return "contains two spaces in a row"
+    return None
+
+
+def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
+    """⛔ Every parse rule for ``edits`` (plan C2), each a refusal naming the edit.
+
+    The fields table is the one declaration; the key table is exact; a missing
+    key is refused rather than read as empty; every value is a string.
+    """
+    scalars: dict[tuple[str, str], str] = {}
+    added: dict[tuple[str, str, str, str], str] = {}
+    removed: dict[tuple[str, str, str, str], str] = {}
+    for index, edit in enumerate(edits):
+        where = _edit_where(index, edit)
+        if "field" not in edit:
+            raise GraphInvalid(
+                f"{where} carries no 'field'. An edit names the one field it changes: "
+                + ", ".join(repr(name) for name in EDIT_FIELDS)
+                + "."
+            )
+        field_name = edit["field"]
+        if not isinstance(field_name, str) or field_name not in EDIT_FIELDS:
+            raise GraphInvalid(
+                f"{where} asks to change the field {field_name!r}, which is not one an "
+                "edit can change. The fields are: "
+                + ", ".join(repr(name) for name in EDIT_FIELDS)
+                + "."
+            )
+        allowed = set(EDIT_KEYS[field_name])
+        if field_name == REMOVE_NAME:
+            if bound:
+                allowed.add(MATCHED)
+            elif MATCHED in edit:
+                raise GraphInvalid(
+                    f"{where} carries 'matched', which is set by the server when the "
+                    "proposal is stored, never by the caller. Leave it out: the server "
+                    "binds the removal to the name it matches in the tree."
+                )
+        unknown = sorted(key for key in edit if key not in allowed)
+        if unknown:
+            raise GraphInvalid(
+                f"{where} carries "
+                + ("keys " if len(unknown) > 1 else "a key ")
+                + ", ".join(repr(key) for key in unknown)
+                + f", which a {field_name!r} edit does not accept. It accepts exactly: "
+                + ", ".join(repr(key) for key in sorted(allowed))
+                + "."
+            )
+        absent = sorted(key for key in allowed if key not in edit)
+        if absent:
+            raise GraphInvalid(
+                f"{where} is missing "
+                + ", ".join(repr(key) for key in absent)
+                + f". A {field_name!r} edit carries exactly: "
+                + ", ".join(repr(key) for key in sorted(allowed))
+                + '. A missing key is never read as empty; send "" if you mean empty.'
+            )
+        for key in sorted(allowed):
+            if not isinstance(edit[key], str):
+                raise GraphInvalid(
+                    f"{where} carries a {key!r} of {type(edit[key]).__name__}; every "
+                    "value in an edit is a string."
+                )
+        gramps_id = edit["gramps_id"]
+        if not gramps_id:
+            raise GraphInvalid(f"{where} names no record: its 'gramps_id' is empty.")
+        if field_name in SCALAR_EDIT_FIELDS:
+            was, now = edit["was"], edit["now"]
+            if not now:
+                raise GraphInvalid(
+                    f"{where} sets {field_name!r} to nothing. Clearing a field is not "
+                    "something an edit does; 'now' must hold the new value."
+                )
+            if now == was:
+                raise GraphInvalid(
+                    f"{where} would not change {field_name!r}: 'now' equals 'was'. "
+                    "Leave the edit out."
+                )
+            problem = _written_whitespace(now)
+            if problem is not None:
+                raise GraphInvalid(
+                    f"{where}'s 'now' {problem}, so the approval dialog would show "
+                    "it differently from what is written. Send the value exactly as "
+                    "it should be stored."
+                )
+            scalar_key = (gramps_id, field_name)
+            if scalar_key in scalars:
+                raise GraphInvalid(
+                    f"the edits {scalars[scalar_key]!r} and {edit['id']!r} both change "
+                    f"{field_name!r} on {gramps_id}. One edit per field per record."
+                )
+            scalars[scalar_key] = str(edit["id"])
+            continue
+        given, surname, kind = edit["given"], edit["surname"], edit["type"]
+        if not given and not surname:
+            raise GraphInvalid(
+                f"{where} names a name with neither 'given' nor 'surname'. At least "
+                "one of them must be given."
+            )
+        if kind not in NAME_TYPES:
+            raise GraphInvalid(
+                f"{where} gives the name type {kind!r}, which is not one Gramps offers. "
+                "'type' is one of: " + ", ".join(sorted(NAME_TYPES)) + "."
+            )
+        if field_name == REMOVE_NAME and bound and not _DIGEST.fullmatch(edit[MATCHED]):
+            raise GraphInvalid(
+                f"{where}'s 'matched' is not a digest of 64 lowercase hex characters, "
+                "so the removal is bound to no name. Propose it again."
+            )
+        if field_name == ADD_NAME:
+            for part in ("given", "surname"):
+                problem = _written_whitespace(edit[part])
+                if problem is not None:
+                    raise GraphInvalid(
+                        f"{where}'s {part!r} {problem}, so the approval dialog would "
+                        "show it differently from what is written."
+                    )
+        triple = (gramps_id, given, surname, kind)
+        mine, other = (added, removed) if field_name == ADD_NAME else (removed, added)
+        if triple in mine:
+            raise GraphInvalid(
+                f"the edits {mine[triple]!r} and {edit['id']!r} both "
+                + ("add" if field_name == ADD_NAME else "remove")
+                + f" the same {kind} name on {gramps_id}. Name it once."
+            )
+        if triple in other:
+            raise GraphInvalid(
+                f"the edits {other[triple]!r} and {edit['id']!r} add and remove the "
+                f"same {kind} name on {gramps_id}, which changes nothing. Leave both out."
+            )
+        mine[triple] = str(edit["id"])
+
+
+def _check_name_targets(
+    citations: Sequence[dict[str, Any]],
+    people: Sequence[dict[str, Any]],
+    edits: Sequence[dict[str, Any]],
+    kind_of: dict[str, str],
+) -> None:
+    """⛔ One citation reaches a person through at most one target, when one is an added name.
+
+    The writer collapses targets by HANDLE (``_attachment_targets``), and an added
+    name, a second added name of the same person, and that person's own node all
+    resolve to the person's handle -- so the dialog would show two edges while
+    one is written (plan C2, review r2 finding 2). Complete here, because an
+    added name always names its person by ``gramps_id``, and so does the only
+    other node that can resolve to that person.
+    """
+    person_of = {
+        str(edit["id"]): str(edit["gramps_id"]) for edit in edits if edit.get("field") == ADD_NAME
+    }
+    node_person = {
+        str(person["id"]): str(person["gramps_id"]) for person in people if person.get("gramps_id")
+    }
+    for citation in citations:
+        targets = list(dict.fromkeys(citation.get("attach_to") or []))
+        named = [target for target in targets if kind_of.get(target) == "name"]
+        if not named:
+            continue
+        reached: dict[str, list[str]] = {}
+        for target in targets:
+            if target in person_of:
+                reached.setdefault(person_of[target], []).append(str(target))
+            elif target in node_person:
+                reached.setdefault(node_person[target], []).append(str(target))
+        for gramps_id, through in reached.items():
+            if len(through) > 1 and any(target in person_of for target in through):
+                raise GraphInvalid(
+                    f"citation {citation.get('id')!r} reaches {gramps_id} through "
+                    + ", ".join(repr(target) for target in through)
+                    + ". Every one of those lands on the same person, so the dialog would "
+                    "show more attachments than are written. Keep one target."
+                )
 
 
 def _named(entry: dict[str, Any]) -> str:
@@ -1494,6 +1925,74 @@ def _place_where(place: dict[str, Any], name_of: Any) -> str:
     return out
 
 
+EDITING_HEADING = "EDITING EXISTING: these records are CHANGED"
+
+EDITED_FOOTER = (
+    "The records under EDITING EXISTING are changed exactly as shown; nothing else "
+    "already in your tree is modified."
+)
+"""⛔ The footer when a proposal edits (E4). ``"Nothing already in your tree is
+modified."`` is false then, so it is replaced rather than kept."""
+
+NOT_READ = "(could not be read from the tree)"
+
+
+def _empty_shown(value: str) -> str:
+    return value if value else "(empty)"
+
+
+def _added_name(edit: dict[str, Any]) -> str:
+    """An added name's given name and surname, as the edit gives them."""
+    parts = (str(edit.get("given") or ""), str(edit.get("surname") or ""))
+    return " ".join(part for part in parts if part)
+
+
+def _references_line(references: Sequence[str]) -> str:
+    """``its citations C1, C2; notes N1 stay in the tree; ...`` from the accessor's list."""
+    citations = [ref.split(" ", 1)[1] for ref in references if ref.startswith("citation ")]
+    notes = [ref.split(" ", 1)[1] for ref in references if ref.startswith("note ")]
+    held = []
+    if citations:
+        held.append(("citation " if len(citations) == 1 else "citations ") + ", ".join(citations))
+    if notes:
+        held.append(("note " if len(notes) == 1 else "notes ") + ", ".join(notes))
+    return (
+        "its "
+        + "; ".join(held)
+        + " stay in the tree; this name no longer refers to "
+        + ("it" if len(citations) + len(notes) == 1 else "them")
+    )
+
+
+def _edit_lines(edit: dict[str, Any], state: EditState | None, attached_to: Any) -> list[str]:
+    """One edit's lines in the dialog. ⛔ **Every declared field renders one** (E4a).
+
+    ⭐ **The before-value is the TREE's** (``EditState.before``), never the graph's
+    ``was``: the agent's claim about the tree is not what the owner checks.
+    """
+    field_name = str(edit.get("field"))
+    if field_name in SCALAR_EDIT_FIELDS:
+        before = state.before if state is not None else NOT_READ
+        return _wrap(
+            f"{EDIT_LABELS[field_name]}: {_empty_shown(before)} -> "
+            f"{_empty_shown(str(edit.get('now') or ''))}",
+            "      ",
+        )
+    if field_name == ADD_NAME:
+        out = _wrap(f"+ alternate name ({edit.get('type')}): {_added_name(edit)}", "      ")
+        # ⭐ Its citations render under it, so the completeness backstop marks
+        # them shown and ALSO WRITTEN does not repeat them.
+        out.extend(attached_to(edit.get("id"), "          "))
+        return out
+    if field_name == REMOVE_NAME:
+        parts = state.before if state is not None else NOT_READ
+        out = _wrap(f"- alternate name ({edit.get('type')}): {parts}", "      ")
+        if state is not None and state.references:
+            out.extend(_wrap(_references_line(state.references), "          "))
+        return out
+    raise GraphInvalid(f"internal: no dialog line for the edit field {field_name!r}")
+
+
 def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     """Everything that would be written, in plain readable text.
 
@@ -1523,6 +2022,8 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     # dropped in silence.
     citations_by_id = {c.get("id"): c for c in graph.citations}
     source_id = graph.source.get("id") if graph.source else None
+    edits_by_id = {e.get("id"): e for e in graph.edits if e.get("field") == ADD_NAME}
+    edit_states = (resolution or Resolution()).edit_states()
 
     shown_events: set[int] = set()
     # ⛔ **EDGES, not nodes, and that distinction is the whole of #167.**
@@ -1542,6 +2043,17 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
 
     def named_node(local_id: Any) -> str:
         """A node's name -- from the tree if it exists there, else from the graph."""
+        # ⭐ An added alternate name is named as itself, on the person read from
+        # the TREE, so an edge onto it reads as what it is (plan C2).
+        added = edits_by_id.get(local_id)
+        if added is not None:
+            person = resolved.get(local_id)
+            on = (
+                f"{person.gramps_id}  {person.display}"
+                if person is not None and person.found
+                else str(added.get("gramps_id"))
+            )
+            return f"the alternate name {_added_name(added)} ({added.get('type')}) of {on}"
         node = resolved.get(local_id)
         if node is not None and node.found:
             return f"{node.gramps_id}  {node.display}"
@@ -1711,7 +2223,30 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     out.append("=" * 62)
     out.append("")
 
-    attaching = [n for n in (resolution or Resolution()).nodes if n.found]
+    # ⛔ **EDITING EXISTING renders FIRST** (plan C2, E4): a change to a record
+    # already in the tree is the part of a proposal most worth reading. Each
+    # record is headed by its display read from the TREE, then one line per
+    # field, before -> after, with the before-value from the tree (never the
+    # graph's ``was``). A graph with no edits renders nothing here.
+    if graph.edits:
+        out.append(EDITING_HEADING)
+        out.append("")
+        order = list(dict.fromkeys(str(edit.get("gramps_id")) for edit in graph.edits))
+        for gramps_id in order:
+            mine = [edit for edit in graph.edits if str(edit.get("gramps_id")) == gramps_id]
+            heading = resolved.get(str(mine[0].get("id")))
+            out.append(
+                f"  {heading.gramps_id}  {heading.display}"
+                if heading is not None and heading.found
+                else f"  {gramps_id}"
+            )
+            for edit in mine:
+                out.extend(_edit_lines(edit, edit_states.get(str(edit.get("id"))), attached_to))
+            out.append("")
+
+    # ⛔ ``purpose == "attach"`` only: a record an edit changes is shown under
+    # EDITING EXISTING, never as something being attached to (plan C2).
+    attaching = [n for n in (resolution or Resolution()).nodes if n.found and n.purpose == "attach"]
     if attaching:
         out.append("ATTACHING TO EXISTING")
         out.append("")
@@ -1868,11 +2403,22 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
                     )
             dropped = dropped_fields(entry)
             if dropped:
+                # ⛔ BR-4: with edits, "nothing already in your tree is changed"
+                # is false. The replacement says only what is true of a mixed
+                # proposal: this field is not applied, the only existing records
+                # changed are the named fields under EDITING EXISTING, and the
+                # creations and attachments shown elsewhere still go ahead.
+                # Without edits the sentence is byte-identical to before.
+                tail = (
+                    " -- NOT applied; of the records already in your tree only the "
+                    "fields named under EDITING EXISTING change, and the creations and "
+                    "attachments shown here still go ahead)"
+                    if graph.edits
+                    else " -- NOT applied; nothing already in your tree is changed)"
+                )
                 out.extend(
                     _wrap(
-                        "(the document also gave "
-                        + ", ".join(dropped)
-                        + " -- NOT applied; nothing already in your tree is changed)",
+                        "(the document also gave " + ", ".join(dropped) + tail,
                         "      ",
                     )
                 )
@@ -1978,8 +2524,13 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             )
         )
         out.append("")
-    out.append("Nothing already in your tree is modified. Existing objects are only")
-    out.append("added to.")
+    if graph.edits:
+        # ⛔ E4: the old sentence is false once a record is edited, so it is
+        # replaced, never kept beside a contradiction.
+        out.extend(_wrap(EDITED_FOOTER, ""))
+    else:
+        out.append("Nothing already in your tree is modified. Existing objects are only")
+        out.append("added to.")
     out.append("")
     out.append("Write it writes all of the above, in ONE transaction.")
     out.append("Cancel writes nothing at all.")
@@ -2033,8 +2584,16 @@ def journal_record(
     backup_path: str = "",
     backup_utc: str = "",
     totals_before: dict[str, int] | None = None,
+    edited: dict[str, list[str]] | None = None,
+    edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """What was written, in enough detail to reverse it by hand.
+
+    ⭐ **``edited`` and ``edits`` for a proposal that changed existing records**
+    (plan C2, E5). ``edited`` names the records changed; ``edits`` carries, in
+    apply order, each field's ``before``, ``after`` and exact ``restore``
+    payload (the intent journal carries ``edits`` with ``before`` only). Both
+    keys are written only when non-empty, so every other record is unchanged.
 
     ⭐ **Every object created is named by its Gramps ID**, which is what somebody
     types into Gramps to find it again. The graph goes in beside it so the record
@@ -2055,7 +2614,7 @@ def journal_record(
     and that step could not be performed. ``accessor.tree_totals()`` produces them
     in O(1), so this is a field to store rather than a walk to add.
     """
-    return {
+    record: dict[str, Any] = {
         "record": JOURNAL_FORMAT,
         "written_utc": written_utc,
         "tree": tree_dir,
@@ -2069,6 +2628,12 @@ def journal_record(
             "totals_before": totals_before or {},
         },
     }
+    changed = {kind: list(ids) for kind, ids in (edited or {}).items() if ids}
+    if changed:
+        record["edited_existing"] = changed
+    if edits:
+        record["edits"] = [dict(entry) for entry in edits]
+    return record
 
 
 def write_journal(tree_dir: str, record: dict[str, Any], *, stem: str) -> tuple[str, str]:
@@ -2154,6 +2719,16 @@ def caller_preview(graph: Graph) -> str:
     creating_source = graph.source if graph.source and not graph.source.get("gramps_id") else None
 
     out: list[str] = []
+    # ⭐ The edits FIRST, from the graph alone: Gramps ID, field, was -> now, and
+    # no name looked up (plan C2). The dialog shows who each record is.
+    if graph.edits:
+        out.append("EDITING EXISTING RECORDS")
+        for edit in graph.edits:
+            out.append(f"  person  {edit.get('gramps_id')}  {_caller_edit_line(edit)}")
+        out.append(
+            "  (the dialog will show each record and its current values, read from the tree)"
+        )
+        out.append("")
     if (
         attaching_people
         or attaching_places
@@ -2231,6 +2806,18 @@ def caller_preview(graph: Graph) -> str:
     return "\n".join(out).rstrip()
 
 
+def _caller_edit_line(edit: dict[str, Any]) -> str:
+    """One edit as the CALLER's preview names it, from the graph alone."""
+    field_name = str(edit.get("field"))
+    if field_name in SCALAR_EDIT_FIELDS:
+        return (
+            f"{EDIT_LABELS[field_name]}: {_empty_shown(str(edit.get('was') or ''))} -> "
+            f"{_empty_shown(str(edit.get('now') or ''))}"
+        )
+    sign = "+" if field_name == ADD_NAME else "-"
+    return f"{sign} alternate name ({edit.get('type')}): {_added_name(edit)}"
+
+
 def _caller_place_name(graph: Graph, local: Any) -> str:
     """A parent place as the CALLER's preview names it: by Gramps ID, or by title.
 
@@ -2283,4 +2870,12 @@ def summary(graph: Graph) -> str:
             parts.append(f"{len(items)} {label}")
     if graph.source:
         parts.append("1 source")
+    if graph.edits:
+        parts.append(f"{len(graph.edits)} edits")
     return ", ".join(parts)
+
+
+def summarise_edited(edited: dict[str, list[str]]) -> str:
+    """The records a write changed, by kind, or ``""`` when it changed none (plan C2)."""
+    parts = [f"{len(ids)} {kind}" for kind, ids in edited.items() if ids]
+    return ("edited " + ", ".join(parts)) if parts else ""

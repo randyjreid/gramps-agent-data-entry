@@ -1047,3 +1047,83 @@ def test_propose_document_stores_a_graph_the_approval_render_would_refuse(tmp_pa
     )
     with pytest.raises(render_guard.UnrenderableTextError):
         document.preview(_note_graph("Ashenmoorward" + chr(0x202E) + " deed"))
+
+
+# ---------------------------------------------------------------------------
+# The EDIT_KEYS matrix (plan C2): every value an edit renders, every guarded
+# character. ⛔ Added beside the NODE_KEYS matrix above, never into it: edits are
+# not a node group and have their own key table.
+# ---------------------------------------------------------------------------
+
+_EDIT_EXAMPLES: dict[str, dict[str, Any]] = dict(
+    given=dict(id="x1", gramps_id="I7001", field="given", was="Quill", now="Quillon"),
+    surname=dict(id="x1", gramps_id="I7001", field="surname", was="Fern", now="Fernwick"),
+    add_alternate_name=dict(
+        id="x1",
+        gramps_id="I7001",
+        field="add_alternate_name",
+        given="Quill",
+        surname="Marrowby",
+        type="Married Name",
+    ),
+    remove_alternate_name=dict(
+        id="x1",
+        gramps_id="I7001",
+        field="remove_alternate_name",
+        given="Quill",
+        surname="Oldwick",
+        type="Also Known As",
+        matched="a" * 64,
+    ),
+)
+
+_EDIT_RENDERED_KEYS: dict[str, tuple[str, ...]] = dict(
+    given=("now",),
+    surname=("now",),
+    add_alternate_name=("given", "surname", "type"),
+    remove_alternate_name=("type",),
+)
+"""The edit keys whose value the dialog prints. A removal's ``given`` and
+``surname`` are compared, never printed: its line shows the TREE's parts."""
+
+
+def _edit_render(edit: dict[str, Any]) -> str:
+    parsed = document.parse(dict(edits=[edit]), bound=True)
+    resolution = document.Resolution(
+        nodes=(
+            document.Resolved("x1", "I7001", "person", True, "Standin, Invented", purpose="edit"),
+        ),
+        edits=(document.EditState("x1", "I7001", edit["field"], before="Quill Oldwick"),),
+    )
+    return document.preview(parsed, resolution)
+
+
+def test_the_edit_matrix_covers_every_declared_field() -> None:
+    assert set(_EDIT_EXAMPLES) == set(document.EDIT_FIELDS) == set(_EDIT_RENDERED_KEYS)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "key", "description"),
+    [
+        (field_name, key, description)
+        for field_name, keys in sorted(_EDIT_RENDERED_KEYS.items())
+        for key in keys
+        for description in sorted(GUARDED)
+    ],
+)
+def test_an_edit_value_carrying_a_guarded_character_never_reaches_the_dialog(
+    field_name: str, key: str, description: str
+) -> None:
+    """Refused at the door by ``parse``, or by the render guard: never shown."""
+    edit = copy.deepcopy(_EDIT_EXAMPLES[field_name])
+    edit[key] = _injected(edit[key], GUARDED[description])
+    try:
+        _edit_render(edit)
+    except (document.GraphInvalid, render_guard.UnrenderableTextError):
+        return
+    raise AssertionError(f"{field_name}.{key} carrying {description} reached the dialog")
+
+
+def test_the_edit_matrix_control_a_clean_edit_renders() -> None:
+    for edit in _EDIT_EXAMPLES.values():
+        assert document.EDITING_HEADING in _edit_render(edit)

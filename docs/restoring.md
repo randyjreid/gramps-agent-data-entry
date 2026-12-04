@@ -293,3 +293,39 @@ restore anything the write *changed* about an existing object.
 
 ⛔ **Gramps' own Edit → Undo does not survive a restart.** It is a process-local list, discarded when
 Gramps closes.
+
+A write made with `propose_edit` also records what it changed, field by field. To reverse that part,
+see the next section.
+
+## Undoing an edit by hand
+
+A proposal made with `propose_edit` changes fields of people already in the tree. Its completed undo
+record in `.gramps-live-api-undo\` holds two things you need:
+
+- `edited_existing`: the Gramps IDs of the people it changed;
+- `edits`: one entry per changed field, **in the order the write applied them**, each with `field`,
+  `before`, `after` and a `restore` payload.
+
+There is no undo tool. Reverse it by hand in Gramps, in this order.
+
+**1. Work through `edits` from the LAST entry to the FIRST.** The order matters: positions in a
+person's list of alternate names were recorded as they stood at each step. For each entry, open the
+person named by `gramps_id` and, depending on `field`:
+
+| `field` | What to do |
+| --- | --- |
+| `surname` | If `restore.surname_created` is true, the primary name had no surname before: remove the surname. Otherwise set the primary name's surname back to `restore.before` |
+| `given` | Set the primary name's given name back to `restore.before` |
+| `add_alternate_name` | Look at the alternate name at position `restore.index` (counting from 0). It should be the name in `after`. If it is, delete it. If it is not, the tree has changed since the write: stop, and do not guess |
+| `remove_alternate_name` | Add the name back, with every part shown in `before`, and **move it to position `restore.index`** (counting from 0) so the list is in its old order. `restore.name` holds the whole name as Gramps stored it, including the citations and notes it pointed to; give it those again |
+
+**2. Then delete every record listed under `created`.** A proposal can create records too, for
+example a citation of a new married name. Those are reversed the way any created record is: delete
+it in Gramps. Both halves are needed; either one alone leaves the tree different from before.
+
+⚠️ **A removed name's citations and notes were never deleted.** The dialog said they stay in the
+tree. If you restore the name, attach them to it again; if you do not, `find_orphans` lists any that
+nothing else uses.
+
+If the backup recorded in the same file predates the write and nothing else has changed the tree
+since, restoring that backup (steps 1 to 7 above) is the exact alternative.

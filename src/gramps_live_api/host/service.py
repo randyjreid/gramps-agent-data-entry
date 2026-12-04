@@ -225,7 +225,13 @@ def _document(
     # single miss refuses the WHOLE batch naming every one that missed.
     # Creating a new object where an id was supplied is precisely the duplicate
     # the id was there to prevent, arriving quietly.
-    resolution = marshal.call(functools.partial(accessor.resolve_nodes, graph))
+    # ⛔ ``bound=True`` for the STORED graph (plan C2), passed only when the graph
+    # carries edits: the shape matters only for a removal, and a graph without
+    # edits keeps the exact call it always made.
+    if graph.get("edits"):
+        resolution = marshal.call(functools.partial(accessor.resolve_nodes, graph, bound=True))
+    else:
+        resolution = marshal.call(functools.partial(accessor.resolve_nodes, graph))
     # ⛔ One question, asked once. ``refusal()`` checks refused before missing so
     # this call site cannot get the order wrong -- and the plugin's re-resolve
     # cannot either, which is where it WAS wrong.
