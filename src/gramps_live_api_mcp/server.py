@@ -254,9 +254,12 @@ FIND_PEOPLE_DESCRIPTION = (
 )
 
 FIND_PLACE_DESCRIPTION = (
-    "Search places in the OPEN tree and get their Gramps IDs. Use it before "
-    "naming a place: a tree often holds several spellings of one village, and "
-    "picking blind makes another. A search term is required."
+    "Search places in the OPEN tree and get their Gramps IDs. Matches a place's "
+    "own name and the names in its hierarchy. A row may carry hierarchy: its name "
+    "then each enclosing place's name, as far as they can be shown; a row without "
+    "it may still sit inside another place. Use it before naming a place: a tree "
+    "often holds several spellings of one village, and picking blind makes "
+    "another. A search term is required."
 )
 
 FIND_SOURCE_DESCRIPTION = (
@@ -359,7 +362,11 @@ READ_RECORD_DESCRIPTION = (
     "family: its father and mother, and its children, each child with their "
     "relationship to the father and to the mother (Birth, Adopted, Stepchild and "
     "so on, as the tree records it). Any other ID (place, source, citation, "
-    "note): that it exists, its kind, and how the tree shows it. Private names, "
+    "note): that it exists, its kind, and how the tree shows it. A place may also "
+    "carry hierarchy, its name then each enclosing place's name in order, as far "
+    "as they can be shown, and enclosed_by, the Gramps ID of the place enclosing "
+    "it. Both are left out when no enclosing place can be shown, so their absence "
+    "does not prove a place has no parent. Private names, "
     "events, citations, participants, families, parents and children are left "
     "out of these lists and not counted. Not returned: a "
     "person's own citations, notes and associations; use list_citations, "

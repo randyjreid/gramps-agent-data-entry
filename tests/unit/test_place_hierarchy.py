@@ -165,6 +165,10 @@ def _fake_gramps(
         def get_gramps_id(self) -> str:
             return self.gramps_id
 
+        def get_placeref_list(self) -> list[Any]:
+            """The refs the writer added. ``find_place`` reads them since plan M8."""
+            return list(self.placerefs)
+
     gramps = ModuleType("gramps")
     gen = ModuleType("gramps.gen")
     database = ModuleType("gramps.gen.db")

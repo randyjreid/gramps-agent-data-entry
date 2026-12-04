@@ -114,6 +114,14 @@ Gramps bounds neither list, so this is what bounds one main-thread callback on a
 pathological tree. When it runs out the walk stops expanding, keeps the rows it
 has, and answers ``cut_short``. An ordinary tree takes well under 2,000."""
 
+PLACE_CHAIN_MAX = 12
+"""The most names a place's ``hierarchy`` holds: its own name and up to eleven above.
+
+Gramps bounds neither the depth of the enclosing links nor their shape, so this,
+with the visited set, is what bounds one chain. When another public enclosing
+place exists past the cap, the text ends with ``, ...``. An ordinary tree is four
+or five levels deep."""
+
 _GENERATIONS = re.compile(r"[0-9]+")
 """ASCII digits only: ``str.isdigit`` accepts digits that ``int()`` then refuses."""
 

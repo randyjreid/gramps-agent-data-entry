@@ -235,6 +235,10 @@ class FakePlace(FakeRecord):
     def get_title(self) -> str:
         return self.name
 
+    def get_placeref_list(self) -> list[Any]:
+        """A flat place: nothing encloses it (plan M8 reads the chain)."""
+        return []
+
 
 @dataclass
 class FakeSource(FakeRecord):
