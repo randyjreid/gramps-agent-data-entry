@@ -436,6 +436,14 @@ class StaleEdit(ValueError):
     """An edit's expectation about the tree no longer holds. Nothing was written."""
 
 
+SHARE_EVENT = "share_event"
+REMOVE_EVENT = "remove_event"
+DELETE_EVENT = "delete_event"
+LINK_FIELDS = (SHARE_EVENT, REMOVE_EVENT, DELETE_EVENT)
+"""The link fields this writer applies (plan G4, PR 1). A copy of the package's
+``LINK_FIELDS`` keys, bound by ``tests/unit/test_link_writer.py``."""
+
+
 def _edits_of(graph):
     return list(graph.get("edits") or [])
 
@@ -556,10 +564,13 @@ def edit_befores(dbstate, graph):
     out = []
     for edit in _edits_of(graph):
         local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
-        if field not in EDIT_FIELDS:
+        if field not in EDIT_FIELDS + LINK_FIELDS:
             raise StaleEdit(
                 f"edit {local!r} names the field {field!r}, which this writer does not apply"
             )
+        if field in LINK_FIELDS:
+            out.append(_link_edit_before(database, edit, _edits_of(graph)))
+            continue
         if field in EVENT_EDIT_FIELDS or field == PREPEND:
             out.append(_record_edit_before(database, edit))
             continue
@@ -828,6 +839,270 @@ def _apply_record_edits(database, trans, edits, styled_text_class):
         database.commit_event(event, trans)
         events.append(gramps_id)
     return applied, events, notes
+
+
+# ---------------------------------------------------------------------------
+# Link edits (plan G4, PR 1): share an event, remove a person's reference to
+# one, delete an event nothing refers to. ⛔ Every precondition is re-checked
+# here, BEFORE the transaction, and every message is value-free: it reaches
+# the ended record and host.log.
+# ---------------------------------------------------------------------------
+
+
+def _digest(obj):
+    """SHA-256 of any Gramps object in its JSON object form, sorted keys. The accessor's twin."""
+    import hashlib
+    import json
+
+    text = json.dumps(_state_of(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _slot_index(person, slot):
+    """``birth_ref_index`` or ``death_ref_index``: an attribute in Gramps 6.0.8, no getter."""
+    value = getattr(person, slot + "_ref_index", -1)
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+
+def _still_in_use(gramps_id):
+    """The accessor's ``_still_in_use`` twin, bound by test. ⛔ Names no referrer (OQ-5)."""
+    return f"delete_event on {gramps_id}: this event is still in use and cannot be deleted"
+
+
+def _references_left(database, event_handle, event_gramps_id, edits):
+    """How many references to an event remain after this graph's removals. ⛔ Ungated.
+
+    ⭐ **Every Family backlink, and every ``EventRef`` to the event on every
+    Person backlink, private ones included**, less one for each person this
+    graph removes from it (plan G4, r1 finding 1). The writer reads the tree
+    whole, so nothing here is rendered: the only thing that leaves is a count.
+    """
+    removed = {
+        str(edit.get("gramps_id"))
+        for edit in edits
+        if edit.get("field") == REMOVE_EVENT and str(edit.get("event")) == event_gramps_id
+    }
+    left = 0
+    seen = set()
+    for class_name, other in database.find_backlink_handles(event_handle):
+        if (class_name, other) in seen:
+            continue
+        seen.add((class_name, other))
+        if class_name == "Family":
+            left += 1
+        elif class_name == "Person":
+            person = database.get_person_from_handle(other)
+            held = sum(1 for ref in person.get_event_ref_list() if ref.ref == event_handle)
+            if str(person.get_gramps_id()) in removed:
+                held -= 1
+            left += max(held, 0)
+    return left
+
+
+def _bound_ref_index(refs, event_handle, edit, where):
+    """The ONE reference a removal is bound to, by event AND digest, or raise."""
+    matched = edit.get("matched")
+    if not isinstance(matched, str) or not matched:
+        raise StaleEdit(
+            f"{where}: it carries no 'matched', so it is bound to nothing. Nothing was written."
+        )
+    hits = [
+        index
+        for index, ref in enumerate(refs)
+        if ref.ref == event_handle and _digest(ref) == matched
+    ]
+    if len(hits) != 1:
+        raise StaleEdit(
+            f"{where}: the event reference this proposal matched has changed or is gone. "
+            "Nothing was written."
+        )
+    return hits[0]
+
+
+def _link_edit_before(database, edit, edits):
+    """One link edit's before-value, every precondition re-checked. ⛔ Raises ``StaleEdit``.
+
+    * ``share_event``: the person and event are there, and the person holds no
+      PUBLIC reference to the event (a private one is the accepted OQ-8 case);
+    * ``remove_event``: the bound digest matches exactly one reference;
+    * ``delete_event``: no reference remains, net of this graph's removals,
+      recounted from the tree (always the generic refusal), and the event's
+      digest is the one bound.
+    """
+    local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
+    where = f"edit {local!r} ({field} on {gramps_id})"
+    entry = {"id": local, "gramps_id": gramps_id, "field": field}
+    if field == DELETE_EVENT:
+        event = database.get_event_from_gramps_id(gramps_id)
+        if event is None:
+            raise StaleEdit(
+                f"edit {local!r}: {gramps_id} is not in this tree. Nothing was written."
+            )
+        matched = edit.get("matched")
+        if not isinstance(matched, str) or not matched:
+            raise StaleEdit(
+                f"{where}: it carries no 'matched', so it is bound to nothing. Nothing was written."
+            )
+        if _references_left(database, event.get_handle(), gramps_id, edits) > 0:
+            raise StaleEdit(_still_in_use(gramps_id) + ". Nothing was written.")
+        if _digest(event) != matched:
+            raise StaleEdit(
+                f"{where}: the event this proposal matched has changed. Nothing was written."
+            )
+        entry["before"] = {"event": _state_of(event)}
+        return entry
+    person = database.get_person_from_gramps_id(gramps_id)
+    if person is None:
+        raise StaleEdit(f"edit {local!r}: {gramps_id} is not in this tree. Nothing was written.")
+    event = database.get_event_from_gramps_id(str(edit.get("event")))
+    if event is None:
+        raise StaleEdit(f"{where}: the event it names is not in this tree. Nothing was written.")
+    handle = event.get_handle()
+    refs = list(person.get_event_ref_list())
+    if field == SHARE_EVENT:
+        if any(ref.ref == handle and not ref.get_privacy() for ref in refs):
+            raise StaleEdit(f"{where}: this person is already on that event. Nothing was written.")
+        entry["before"] = ""
+        return entry
+    index = _bound_ref_index(refs, handle, edit, where)
+    entry["before"] = {
+        "index": index,
+        "ref": _state_of(refs[index]),
+        "birth_ref_index": _slot_index(person, "birth"),
+        "death_ref_index": _slot_index(person, "death"),
+    }
+    return entry
+
+
+def _shared_role_shown(role):
+    """``document.share_role_shown``'s twin: what the dialog showed, for the journal."""
+    return str(role or "").strip() or "Primary"
+
+
+def _apply_link_edits(database, trans, edits):
+    """⭐ The link pass (plan G4): after the C2 edits, before citations, in the same transaction.
+
+    ⛔ **Fixed apply order**: per person (first appearance), its shares in graph
+    order, then its removals in DESCENDING index; then every delete, last, so a
+    delete runs only after this graph's removals of its referrers. Each person
+    is fetched once and committed once.
+
+    Undo is the journal's ``restore`` payloads in REVERSE apply order.
+
+    Returns ``(applied, edited people, deleted events)``.
+    """
+    from gramps.gen.lib import EventRef, EventType
+
+    applied = []
+    people = []
+    deleted = []
+    links = [edit for edit in edits if edit.get("field") in LINK_FIELDS]
+    order = list(
+        dict.fromkeys(
+            str(edit.get("gramps_id"))
+            for edit in links
+            if edit.get("field") in (SHARE_EVENT, REMOVE_EVENT)
+        )
+    )
+    for gramps_id in order:
+        mine = [
+            edit
+            for edit in links
+            if str(edit.get("gramps_id")) == gramps_id
+            and edit.get("field") in (SHARE_EVENT, REMOVE_EVENT)
+        ]
+        person = database.get_person_from_gramps_id(gramps_id)
+        for edit in (e for e in mine if e.get("field") == SHARE_EVENT):
+            event_id = str(edit.get("event"))
+            event = database.get_event_from_gramps_id(event_id)
+            ref = EventRef()
+            ref.ref = event.get_handle()
+            # ⛔ The create path's own role function (r1 finding 4).
+            ref.set_role(_event_role(edit.get("role")))
+            kind = event.get_type()
+            # ⭐ The create path's slot rule, copied exactly (events loop above).
+            slot = ""
+            if kind == EventType.BIRTH and person.get_birth_ref() is None:
+                person.set_birth_ref(ref)
+                slot = "birth"
+            elif kind == EventType.DEATH and person.get_death_ref() is None:
+                person.set_death_ref(ref)
+                slot = "death"
+            else:
+                person.add_event_ref(ref)
+            index = next(
+                (i for i, held in enumerate(person.get_event_ref_list()) if held is ref), None
+            )
+            if index is None:
+                # ⛔ Inside the transaction, so this aborts it whole.
+                raise StaleEdit(
+                    f"edit {edit.get('id')!r} (share_event on {gramps_id}): Gramps did not add "
+                    "the reference. Nothing was written."
+                )
+            applied.append(
+                {
+                    "id": edit.get("id"),
+                    "gramps_id": gramps_id,
+                    "field": SHARE_EVENT,
+                    "before": "",
+                    "after": f"{event_id} as {_shared_role_shown(edit.get('role'))}",
+                    "restore": {"index": index, "ref": _state_of(ref), "slot": slot},
+                }
+            )
+        removals = []
+        for edit in (e for e in mine if e.get("field") == REMOVE_EVENT):
+            event_id = str(edit.get("event"))
+            handle = database.get_event_from_gramps_id(event_id).get_handle()
+            where = f"edit {edit.get('id')!r} (remove_event on {gramps_id})"
+            index = _bound_ref_index(list(person.get_event_ref_list()), handle, edit, where)
+            removals.append((index, edit, event_id))
+        for index, edit, event_id in sorted(removals, key=lambda item: item[0], reverse=True):
+            refs = list(person.get_event_ref_list())
+            birth = person.get_birth_ref()
+            death = person.get_death_ref()
+            restore = {
+                "index": index,
+                "ref": None,
+                "birth_ref_index": _slot_index(person, "birth"),
+                "death_ref_index": _slot_index(person, "death"),
+            }
+            gone = refs.pop(index)
+            restore["ref"] = _state_of(gone)
+            # ⭐ What Gramps' own ``_remove_handle_references`` does, measured
+            # equal at every index by the PR 1 probe: keep the birth and death
+            # refs, rebuild the list, re-set both slots; a removed slot is -1.
+            person.set_event_ref_list(refs)
+            person.set_birth_ref(None if birth is None or birth is gone else birth)
+            person.set_death_ref(None if death is None or death is gone else death)
+            applied.append(
+                {
+                    "id": edit.get("id"),
+                    "gramps_id": gramps_id,
+                    "field": REMOVE_EVENT,
+                    "before": event_id,
+                    "after": "",
+                    "restore": restore,
+                }
+            )
+        database.commit_person(person, trans)
+        people.append(gramps_id)
+    for edit in (e for e in links if e.get("field") == DELETE_EVENT):
+        gramps_id = str(edit.get("gramps_id"))
+        event = database.get_event_from_gramps_id(gramps_id)
+        state = _state_of(event)
+        database.remove_event(event.get_handle(), trans)
+        applied.append(
+            {
+                "id": edit.get("id"),
+                "gramps_id": gramps_id,
+                "field": DELETE_EVENT,
+                "before": gramps_id,
+                "after": "",
+                "restore": {"event": state},
+            }
+        )
+        deleted.append(gramps_id)
+    return applied, people, deleted
 
 
 def _name_types_or_refuse(graph, name_type_class):
@@ -1132,6 +1407,7 @@ def write(dbstate, graph):
     edited_people = []
     edited_events = []
     edited_notes = []
+    deleted_events = []
 
     with DbTxn(("Document: " + str(title))[:80], database) as trans:
         # --- the source ------------------------------------------------------
@@ -1420,16 +1696,22 @@ def write(dbstate, graph):
         # once, every edit on it applied, and it is committed once.
         # ⭐ People first, exactly as PR 1 applies them; then events and notes
         # (PR 2), each record fetched once and committed once.
+        # ⛔ Link edits are excluded here and applied by their own pass below
+        # (plan G4), so a graph with none takes exactly the path it always did.
         person_edits = [
             edit
             for edit in edits
-            if edit.get("field") not in EVENT_EDIT_FIELDS and edit.get("field") != PREPEND
+            if edit.get("field") not in EVENT_EDIT_FIELDS
+            and edit.get("field") != PREPEND
+            and edit.get("field") not in LINK_FIELDS
         ]
         if person_edits:
             applied, pending_names, edited_people = _apply_edits(
                 database, trans, person_edits, handles, kinds, Name, Surname, NameType
             )
-        if len(person_edits) != len(edits):
+        if any(
+            edit.get("field") in EVENT_EDIT_FIELDS or edit.get("field") == PREPEND for edit in edits
+        ):
             StyledText = None
             if any(edit.get("field") == PREPEND for edit in edits):
                 from gramps.gen.lib import StyledText
@@ -1437,6 +1719,12 @@ def write(dbstate, graph):
                 database, trans, edits, StyledText
             )
             applied = list(applied) + more
+
+        # --- link edits (plan G4): after the field edits, before citations ---
+        if any(edit.get("field") in LINK_FIELDS for edit in edits):
+            linked, linked_people, deleted_events = _apply_link_edits(database, trans, edits)
+            applied = list(applied) + linked
+            edited_people = list(dict.fromkeys(list(edited_people) + linked_people))
 
         # --- citations, attached to whatever they support --------------------
         for spec in graph.get("citations") or []:
@@ -1529,6 +1817,9 @@ def write(dbstate, graph):
             if ids
         }
         result["edits"] = applied
+        # ⭐ Only when an event was deleted (plan G4, BR-3's rule).
+        if deleted_events:
+            result["deleted"] = {"events": list(deleted_events)}
     return result
 
 

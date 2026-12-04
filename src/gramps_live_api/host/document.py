@@ -338,18 +338,45 @@ def place_not_editable(gramps_id: str) -> str:
     return f"place on {gramps_id}: this event's place cannot be edited"
 
 
+SHARE_EVENT = "share_event"
+REMOVE_EVENT = "remove_event"
+DELETE_EVENT = "delete_event"
+
 LINK_FIELDS: dict[str, str] = dict(
     share_event="person",
+    remove_event="person",
+    delete_event="event",
 )
-"""PROBE: the sibling table (plan G4, OQ-1)."""
+"""⭐ **The edits that change which records point at which** (plan G4), and the
+kind of record each one names by ``gramps_id``.
+
+⛔ **A sibling of ``EDIT_FIELDS``, never a part of it.** The G4 inventory probe
+measured four existing assertions that pin ``EDIT_FIELDS`` exactly, so these go
+here and every lookup of a field's kind goes through ``field_kind``. They ride
+the same ``edits`` list, parse, resolution, journal and dialog (OQ-1), and they
+are proposed through ``propose_links`` (``propose_edit`` refuses them)."""
 
 LINK_KEYS: dict[str, frozenset[str]] = dict(
     share_event=frozenset({"id", "gramps_id", "field", "event", "role"}),
+    remove_event=frozenset({"id", "gramps_id", "field", "event"}),
+    delete_event=frozenset({"id", "gramps_id", "field"}),
+)
+"""⛔ Exactly the keys each link edit accepts, as the AGENT sends it. A bound
+field's ``matched`` is the server's; see ``MATCHED_FIELDS``."""
+
+LINK_LABELS: dict[str, str] = dict(
+    share_event="share an event with this person",
+    remove_event="remove this person from an event",
+    delete_event="delete an unused event",
 )
 
 
 def field_kind(field_name: Any) -> str | None:
-    """The kind of record an edit's field changes, from EITHER table, or ``None``."""
+    """⛔ The kind of record an edit's field changes, from EITHER table, or ``None``.
+
+    The one combined accessor (plan G4, OQ-1): ``EDIT_FIELDS`` stays the C2
+    declaration, byte-identical, and ``LINK_FIELDS`` sits beside it.
+    """
     if not isinstance(field_name, str):
         return None
     return EDIT_FIELDS.get(field_name) or LINK_FIELDS.get(field_name)
@@ -382,6 +409,13 @@ MATCHED = "matched"
 Refused by name in the agent's graph (``parse`` unbound) and REQUIRED in the
 stored graph (``parse(bound=True)``), so the name removed at approval is the one
 the proposal saw (plan C2, review r3 finding 1 and r4 finding 2)."""
+
+MATCHED_FIELDS: frozenset[str] = frozenset({"remove_alternate_name", REMOVE_EVENT, DELETE_EVENT})
+"""⛔ **Every field bound to what the tree held at proposal** (plan G4, generalising
+C2's removal binding). Unbound ``parse`` refuses ``matched`` on each; bound
+``parse`` requires it as 64 lowercase hex characters; the server binds each
+from ``/resolve``. ``remove_event`` is bound to the person's one public
+``EventRef`` to that event, ``delete_event`` to the whole ``Event``."""
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -544,6 +578,30 @@ class EditState:
 
     ⛔ **The owner's dialog only** (plan E10, OQ-11). ``/resolve`` sends only
     reasons and digests, so this never reaches an agent-facing wire."""
+
+    # ---- plan G4: link edits (additive; every C2 state leaves these at default)
+
+    role: str = ""
+    """For ``share_event``: the role as the writer STORES it (stripped, ``Primary``
+    when empty). For ``remove_event``: the removed reference's role as the tree
+    holds it."""
+
+    slot: str = ""
+    """``"birth"``, ``"death"`` or ``""``. For ``share_event``: the slot the new
+    reference fills, by the create path's rule. For ``remove_event``: the slot the
+    removed reference holds, which is left empty after the write (G4-5)."""
+
+    left_on_event: tuple[str, ...] = ()
+    """For ``remove_event``: who is on the event after every link edit of this
+    graph, public only, each ``I..  display (role)`` (G4-2)."""
+
+    left_hidden: bool = False
+    """For ``remove_event``: a private record or reference remains on the event.
+    ⛔ The owner's dialog only, never on an agent-facing wire."""
+
+    removals_first: bool = False
+    """For ``delete_event``: the graph removes references to this event first, so
+    "nothing refers to it" holds only after those removals."""
 
 
 @dataclass(frozen=True)
@@ -740,6 +798,26 @@ def edit_targets(graph: Graph) -> tuple[Requested, ...]:
     return tuple(
         Requested(str(edit["id"]), str(edit["gramps_id"]), str(field_kind(edit["field"])))
         for edit in graph.edits
+    )
+
+
+LINKED_SUFFIX = ":event"
+"""The synthetic local id of the event a share or a removal names: ``<edit id>:event``."""
+
+
+def link_targets(graph: Graph) -> tuple[Requested, ...]:
+    """The SECOND record each link edit names (plan G4): the ``event`` of a share or removal.
+
+    ⭐ **Resolved by the same lookup as every edit target**, so a private event the
+    agent named is refused by name and a missing one reported missing (ruling 1).
+    Each resolves with ``purpose="edit"`` and never appears under ATTACHING TO
+    EXISTING. ``parse`` refuses a graph whose own local ids include a synthetic
+    one, so the two can never share a key in ``Resolution.by_local_id``.
+    """
+    return tuple(
+        Requested(str(edit["id"]) + LINKED_SUFFIX, str(edit["event"]), "event")
+        for edit in graph.edits
+        if edit.get("field") in (SHARE_EVENT, REMOVE_EVENT)
     )
 
 
@@ -1339,7 +1417,8 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
                 f"event {event.get('id')!r} names an existing event by gramps_id and "
                 "also names 'people', 'family' or 'role'. An event already in the "
                 "tree keeps the participants it has -- attach a citation or a note "
-                "to it instead, and drop those fields."
+                "to it instead, and drop those fields. To add or remove a person on "
+                "an existing event, use propose_links."
             )
         check(f"event {event.get('id')!r}'s place", event.get("place"), must_be="place")
         for person in event.get("people") or []:
@@ -1591,6 +1670,7 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     # ⛔ **The edits, after the structural refusals and before the
     # committed-change rule** (plan C2): specific before general.
     _check_edits(edits, bound=bound)
+    _check_links(edits, known)
     _check_name_targets(citations, people, edits, kind_of)
 
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
@@ -1709,20 +1789,25 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 + "."
             )
         field_name = edit["field"]
-        if isinstance(field_name, str) and field_name in LINK_FIELDS:
-            allowed_links = set(LINK_KEYS[field_name])
-            unknown_links = sorted(key for key in edit if key not in allowed_links)
-            if unknown_links:
-                raise GraphInvalid(f"{where} carries {unknown_links}")
-            continue
-        if not isinstance(field_name, str) or field_name not in EDIT_FIELDS:
+        if not isinstance(field_name, str) or field_kind(field_name) is None:
             raise GraphInvalid(
                 f"{where} asks to change the field {field_name!r}, which is not one an "
                 "edit can change. The fields are: "
                 + ", ".join(repr(name) for name in EDIT_FIELDS)
+                + ", and, through propose_links: "
+                + ", ".join(repr(name) for name in LINK_FIELDS)
                 + "."
             )
-        allowed = set(EDIT_KEYS[field_name])
+        allowed = set(EDIT_KEYS.get(field_name) or LINK_KEYS[field_name])
+        if field_name in LINK_FIELDS and field_name in MATCHED_FIELDS:
+            if bound:
+                allowed.add(MATCHED)
+            elif MATCHED in edit:
+                raise GraphInvalid(
+                    f"{where} carries 'matched', which is set by the server when the "
+                    "proposal is stored, never by the caller. Leave it out: the server "
+                    "binds the edit to what it matches in the tree."
+                )
         if field_name == REMOVE_NAME:
             if bound:
                 allowed.add(MATCHED)
@@ -1760,6 +1845,19 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
         gramps_id = edit["gramps_id"]
         if not gramps_id:
             raise GraphInvalid(f"{where} names no record: its 'gramps_id' is empty.")
+        if field_name in LINK_FIELDS:
+            # ⭐ The edits doctrine, and nothing more (plan G4): exact keys,
+            # presence, every value a string. ⛔ **Rule W does not apply to
+            # ``role``**: share accepts every string the create path accepts and
+            # stores it through the create path's own ``_event_role``.
+            if "event" in allowed and not edit["event"]:
+                raise GraphInvalid(f"{where} names no event: its 'event' is empty.")
+            if field_name in MATCHED_FIELDS and bound and not _DIGEST.fullmatch(edit[MATCHED]):
+                raise GraphInvalid(
+                    f"{where}'s 'matched' is not a digest of 64 lowercase hex characters, "
+                    "so the edit is bound to nothing in the tree. Propose it again."
+                )
+            continue
         if field_name in SCALAR_EDIT_FIELDS:
             was, now = edit["was"], edit["now"]
             if not now:
@@ -1829,6 +1927,66 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 f"same {kind} name on {gramps_id}, which changes nothing. Leave both out."
             )
         mine[triple] = str(edit["id"])
+
+
+def _check_links(edits: Sequence[dict[str, Any]], known: set[str]) -> None:
+    """⛔ The refusals between link edits (plan G4), each naming the edit ids.
+
+    Runs after ``_check_edits``, so every link edit here already has its exact
+    keys, all strings. Refused: the same (person, event) twice; a share and a
+    removal of the same pair; a delete of an event a share in this graph
+    targets, or that a C2 edit changes; the same event deleted twice; and a
+    graph whose own local ids include a link's synthetic ``<id>:event``.
+    """
+    pairs: dict[tuple[str, str], tuple[str, str]] = {}
+    shared: dict[str, str] = {}
+    deleted: dict[str, str] = {}
+    changed: dict[str, str] = {}
+    for edit in edits:
+        field_name, local = edit.get("field"), str(edit.get("id"))
+        gramps_id = str(edit.get("gramps_id"))
+        if field_name in EVENT_EDIT_FIELDS:
+            changed.setdefault(gramps_id, local)
+        if field_name in (SHARE_EVENT, REMOVE_EVENT):
+            synthetic = local + LINKED_SUFFIX
+            if synthetic in known:
+                raise GraphInvalid(
+                    f"the local id {synthetic!r} is used in this graph, and it is the name "
+                    f"the server gives the event edit {local!r} names. Rename that id."
+                )
+            pair = (gramps_id, str(edit["event"]))
+            first = pairs.get(pair)
+            if first is not None:
+                verb = (
+                    "share and remove"
+                    if first[1] != field_name
+                    else ("both share" if field_name == SHARE_EVENT else "both remove")
+                )
+                raise GraphInvalid(
+                    f"the edits {first[0]!r} and {local!r} {verb} the event {pair[1]} on "
+                    f"{pair[0]}. One link edit per person and event."
+                )
+            pairs[pair] = (local, str(field_name))
+            if field_name == SHARE_EVENT:
+                shared.setdefault(pair[1], local)
+        if field_name == DELETE_EVENT:
+            if gramps_id in deleted:
+                raise GraphInvalid(
+                    f"the edits {deleted[gramps_id]!r} and {local!r} both delete {gramps_id}. "
+                    "Delete it once."
+                )
+            deleted[gramps_id] = local
+    for gramps_id, local in deleted.items():
+        if gramps_id in shared:
+            raise GraphInvalid(
+                f"the edit {local!r} deletes {gramps_id}, which the edit "
+                f"{shared[gramps_id]!r} shares with a person. Leave one of them out."
+            )
+        if gramps_id in changed:
+            raise GraphInvalid(
+                f"the edit {local!r} deletes {gramps_id}, which the edit "
+                f"{changed[gramps_id]!r} changes. Leave one of them out."
+            )
 
 
 def _check_name_targets(
@@ -2163,6 +2321,135 @@ def _participant_lines(state: EditState | None) -> list[str]:
     return out
 
 
+EDITED_AND_DELETED_FOOTER = (
+    "The records under EDITING EXISTING are changed exactly as shown, and the events "
+    "marked DELETE are removed from the tree; nothing else already in your tree is "
+    "modified."
+)
+"""⛔ The footer when a proposal deletes an event (plan G4): the edited footer
+would say nothing is removed, so a delete gets its own sentence."""
+
+
+def share_role_shown(role: Any) -> str:
+    """⛔ A shared event's role as the dialog shows it: stripped, ``Primary`` when empty.
+
+    The writer stores it through the create path's own ``_event_role``, which
+    strips it and writes PRIMARY for an empty one (plan G4, r1 finding 4). Unlike
+    the create line, ``Primary`` is not suppressed: a share line with no role
+    would leave the owner guessing.
+    """
+    return str(role or "").strip() or "Primary"
+
+
+def _linked_event(edit: dict[str, Any], resolved: dict[str, Resolved]) -> str:
+    """The event a share or removal names, as the TREE shows it, else its Gramps ID."""
+    node = resolved.get(str(edit.get("id")) + LINKED_SUFFIX)
+    if node is not None and node.found:
+        return f"{node.gramps_id}  {node.display}"
+    return str(edit.get("event"))
+
+
+def _held_line(references: Sequence[str], tail: str) -> str:
+    """``citations C1, C2; notes N1; place P1`` followed by ``tail``."""
+    groups: list[str] = []
+    for kind, plural in (("citation", "citations"), ("note", "notes"), ("place", "place")):
+        ids = [ref.split(" ", 1)[1] for ref in references if ref.startswith(kind + " ")]
+        if ids:
+            groups.append((kind if len(ids) == 1 else plural) + " " + ", ".join(ids))
+    return "; ".join(groups) + tail
+
+
+def _link_lines(
+    edit: dict[str, Any],
+    state: EditState | None,
+    resolved: dict[str, Resolved],
+    deleting: frozenset[str] = frozenset(),
+) -> list[str]:
+    """One LINK edit's lines in the dialog (plan G4). ⛔ Every link field renders one.
+
+    ⭐ Everything after the first line is the TREE's, from ``EditState``: who is
+    on the event, the slot, the reference's own citations and notes, and who is
+    left on it. Never the graph's claim about the tree.
+    """
+    field_name = str(edit.get("field"))
+    indent, deeper = "      ", "          "
+    if field_name == SHARE_EVENT:
+        role = (
+            state.role if state is not None and state.role else share_role_shown(edit.get("role"))
+        )
+        out = _wrap(f"+ event: {_linked_event(edit, resolved)} as {role}", indent)
+        for line in _participant_lines(state):
+            out.append("    " + line)
+        if state is not None and state.slot:
+            out.extend(_wrap(f"this becomes this person's {state.slot} event", deeper))
+        return out
+    if field_name == REMOVE_EVENT:
+        role = state.role if state is not None else NOT_READ
+        out = _wrap(f"- event: {_linked_event(edit, resolved)} (role {role})", indent)
+        if state is None:
+            return out
+        if state.slot:
+            out.extend(
+                _wrap(
+                    f"this is this person's {state.slot.upper()} reference: after this they "
+                    f"have no {state.slot} event",
+                    deeper,
+                )
+            )
+        if state.references:
+            out.extend(
+                _wrap("the reference's own " + _held_line(state.references, " go with it"), deeper)
+            )
+        if state.left_on_event:
+            out.extend(_wrap("left on this event: " + ", ".join(state.left_on_event), deeper))
+        if state.left_hidden:
+            out.extend(
+                _wrap("also left on this event: a record marked private, not named here", deeper)
+            )
+        if not state.left_on_event and not state.left_hidden and str(edit.get("event")) in deleting:
+            # ⛔ The same graph deletes it: "is NOT deleted" would be false.
+            out.extend(
+                _wrap(
+                    "nobody will be on this event: it is DELETED, as shown under it in this "
+                    "section",
+                    deeper,
+                )
+            )
+        elif not state.left_on_event and not state.left_hidden:
+            out.extend(
+                _wrap(
+                    "nobody will be on this event: it stays in the tree, unreferenced, and is "
+                    "NOT deleted",
+                    deeper,
+                )
+            )
+        return out
+    if field_name == DELETE_EVENT:
+        out = _wrap("x DELETE this event from the tree", indent)
+        if state is not None and state.removals_first:
+            out.extend(
+                _wrap(
+                    "nothing else refers to it once the removals in this proposal are made",
+                    deeper,
+                )
+            )
+        else:
+            out.extend(_wrap("nothing else refers to it", deeper))
+        if state is not None and state.references:
+            out.extend(
+                _wrap(
+                    "its "
+                    + _held_line(
+                        state.references,
+                        " stay in the tree, and may become unreferenced (find_orphans shows them)",
+                    ),
+                    deeper,
+                )
+            )
+        return out
+    raise GraphInvalid(f"internal: no dialog line for the link field {field_name!r}")
+
+
 def _edit_lines(edit: dict[str, Any], state: EditState | None, attached_to: Any) -> list[str]:
     """One edit's lines in the dialog. ⛔ **Every declared field renders one** (E4a).
 
@@ -2458,6 +2745,10 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             return field_kind(edit.get("field")) or "", str(edit.get("gramps_id"))
 
         order = list(dict.fromkeys(record_of(edit) for edit in graph.edits))
+        # ⭐ The events this graph deletes, so a removal from one says so (plan G4).
+        deleting = frozenset(
+            str(edit.get("gramps_id")) for edit in graph.edits if edit.get("field") == DELETE_EVENT
+        )
         shared_ids = {
             gramps_id
             for _kind, gramps_id in order
@@ -2479,6 +2770,11 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             if EDIT_FIELDS.get(str(mine[0].get("field"))) == "event":
                 out.extend(_participant_lines(edit_states.get(str(mine[0].get("id")))))
             for edit in mine:
+                if edit.get("field") in LINK_FIELDS:
+                    out.extend(
+                        _link_lines(edit, edit_states.get(str(edit.get("id"))), resolved, deleting)
+                    )
+                    continue
                 out.extend(_edit_lines(edit, edit_states.get(str(edit.get("id"))), attached_to))
             out.append("")
 
@@ -2762,7 +3058,10 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             )
         )
         out.append("")
-    if graph.edits:
+    if any(edit.get("field") == DELETE_EVENT for edit in graph.edits):
+        # ⛔ Plan G4: a delete removes a record, which the edited footer denies.
+        out.extend(_wrap(EDITED_AND_DELETED_FOOTER, ""))
+    elif graph.edits:
         # ⛔ E4: the old sentence is false once a record is edited, so it is
         # replaced, never kept beside a contradiction.
         out.extend(_wrap(EDITED_FOOTER, ""))
@@ -2824,8 +3123,13 @@ def journal_record(
     totals_before: dict[str, int] | None = None,
     edited: dict[str, list[str]] | None = None,
     edits: list[dict[str, Any]] | None = None,
+    deleted: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """What was written, in enough detail to reverse it by hand.
+
+    ⭐ **``deleted`` for a proposal that deleted events** (plan G4): written as
+    ``deleted_existing`` only when non-empty. Each deleted event's whole state is
+    in that edit's ``restore`` payload, which is what undoing it needs.
 
     ⭐ **``edited`` and ``edits`` for a proposal that changed existing records**
     (plan C2, E5). ``edited`` names the records changed; ``edits`` carries, in
@@ -2871,6 +3175,9 @@ def journal_record(
         record["edited_existing"] = changed
     if edits:
         record["edits"] = [dict(entry) for entry in edits]
+    gone = {kind: list(ids) for kind, ids in (deleted or {}).items() if ids}
+    if gone:
+        record["deleted_existing"] = gone
     return record
 
 
@@ -3055,6 +3362,13 @@ def caller_preview(graph: Graph) -> str:
 def _caller_edit_line(edit: dict[str, Any]) -> str:
     """One edit as the CALLER's preview names it, from the graph alone."""
     field_name = str(edit.get("field"))
+    # ⭐ Link edits (plan G4), from the graph alone: no event looked up.
+    if field_name == SHARE_EVENT:
+        return f"+ event {edit.get('event')} as {share_role_shown(edit.get('role'))}"
+    if field_name == REMOVE_EVENT:
+        return f"- event {edit.get('event')} (this person's reference to it is removed)"
+    if field_name == DELETE_EVENT:
+        return "x DELETE this event from the tree (refused if anything still refers to it)"
     if field_name == PREPEND:
         return "note text: adding at the top, the existing text kept below it:"
     if field_name == "date":
@@ -3136,3 +3450,9 @@ def summarise_edited(edited: dict[str, list[str]]) -> str:
     """The records a write changed, by kind, or ``""`` when it changed none (plan C2)."""
     parts = [f"{len(ids)} {kind}" for kind, ids in edited.items() if ids]
     return ("edited " + ", ".join(parts)) if parts else ""
+
+
+def summarise_deleted(deleted: dict[str, list[str]]) -> str:
+    """The records a write deleted, by kind, or ``""`` when it deleted none (plan G4)."""
+    parts = [f"{len(ids)} {kind}" for kind, ids in deleted.items() if ids]
+    return ("deleted " + ", ".join(parts)) if parts else ""

@@ -758,7 +758,7 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
             )
             + tuple(
                 document.Resolved(r.local_id, r.gramps_id, r.kind, found=False, purpose="edit")
-                for r in document.edit_targets(parsed)
+                for r in document.edit_targets(parsed) + document.link_targets(parsed)
             )
         )
     database = _DBSTATE.db
@@ -796,7 +796,9 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     # ``_already_cited`` must not test the owner's citation list for a citation
     # aimed at an added name, which holds none yet (review r2 finding 1).
     targets: dict[str, typing.Any] = {}
-    for request in document.edit_targets(parsed):
+    # ⭐ Plan G4: the event a share or removal names resolves through the SAME
+    # gated fetch, under the synthetic id ``<edit id>:event``.
+    for request in document.edit_targets(parsed) + document.link_targets(parsed):
         existed, obj = _by_gramps_id(database, request.kind, request.gramps_id)
         if obj is not None:
             targets[request.local_id] = obj
@@ -1000,6 +1002,7 @@ def _edit_states(
         if record is None:
             continue
         if edit["field"] in document.LINK_FIELDS:
+            states.append(_link_edit_state(database, parsed, edit, targets, bound=bound))
             continue
         kind = document.EDIT_FIELDS[str(edit["field"])]
         if kind == "event":
@@ -1263,6 +1266,359 @@ def _edit_state(
         matched=_name_digest(name),
         index=index,
         references=_name_references(database, name),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Link edits (plan G4): share an event, remove a person's reference, delete an
+# unused event. ⛔ The writer carries a twin of ``_digest``, bound by test.
+# ---------------------------------------------------------------------------
+
+
+def _digest(obj: typing.Any) -> str:
+    """The SHA-256 of any Gramps object in its JSON object form, sorted keys.
+
+    ⭐ The same shape as ``_name_digest``, for an ``EventRef`` or a whole
+    ``Event``. The writer's ``_digest`` is its twin, bound by test.
+    """
+    import hashlib
+    import json
+
+    text = json.dumps(_state_of(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _vital_slot(event: typing.Any) -> str:
+    """``"birth"`` or ``"death"`` for a built-in Birth or Death event, else ``""``.
+
+    ⛔ **Never the localised text, and never a custom type**: the PR 1 probe
+    measured a CUSTOM type named "Birth" with ``xml_str`` "Birth", which the
+    writer's ``kind == EventType.BIRTH`` does NOT treat as a birth.
+    """
+    try:
+        kind = event.get_type()
+        if kind.is_custom():
+            return ""
+        key = str(kind.xml_str())
+    except Exception:
+        return ""
+    return {"Birth": "birth", "Death": "death"}.get(key, "")
+
+
+def _slot_index(person: typing.Any, slot: str) -> int:
+    """A person's ``birth_ref_index`` or ``death_ref_index``, ``-1`` when unreadable.
+
+    ⚠️ **An attribute, not a getter**: Gramps 6.0.8's ``Person`` has no
+    ``get_birth_ref_index`` (measured on the G4 build). An int, so reading it
+    reads nothing private. The writer's ``_slot_index`` is its twin.
+    """
+    value = getattr(person, slot + "_ref_index", -1)
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+
+class _Referrer(typing.NamedTuple):
+    """One record that points at an event, as far as privacy lets it be read.
+
+    ⛔ ``gramps_id`` is ``None`` for a PRIVATE record, whose references are never
+    read. For a public record, ``roles`` are its PUBLIC references' roles and
+    ``private`` counts its private references -- each read only for its ``ref``
+    handle, to be counted, and never rendered, returned or logged.
+    """
+
+    kind: str
+    gramps_id: str | None
+    shown: str
+    roles: tuple[str, ...]
+    private: int
+
+
+def _event_referrers(database: typing.Any, event: typing.Any) -> list[_Referrer]:
+    """Every Person and Family referring to ``event``. ⛔ Raises if the lookup fails.
+
+    ⭐ **References, not referrers** (plan G4, r1 finding 1): a public person
+    holding one public and one private reference to the event counts two. The
+    backlink lookup is the same call ``_participant_rows`` makes; a failure
+    raises rather than reading as *nobody*, the ``find_orphans`` doctrine.
+    """
+    handle = event.get_handle()
+    out: list[_Referrer] = []
+    seen = set()
+    for class_name, other in database.find_backlink_handles(handle):
+        if (class_name, other) in seen:
+            continue
+        seen.add((class_name, other))
+        if class_name == "Person":
+            record = _public(database.get_person_from_handle(other))
+            what = "person"
+        elif class_name == "Family":
+            record = _public(database.get_family_from_handle(other))
+            what = "family"
+        else:
+            continue
+        if record is None:
+            out.append(_Referrer(what, None, "", (), 0))
+            continue
+        roles: list[str] = []
+        private = 0
+        for ref in record.get_event_ref_list():
+            if ref.ref != handle:
+                continue
+            if _public(ref) is None:
+                private += 1
+                continue
+            roles.append(_text(ref.get_role()))
+        shown = (
+            _person_display(record, database)
+            if what == "person"
+            else _family_display(database, record)
+        )
+        out.append(_Referrer(what, str(record.get_gramps_id()), shown, tuple(roles), private))
+    return out
+
+
+def _removed_from(parsed: document.Graph, event_gramps_id: str) -> set[str]:
+    """The people this graph removes from ``event_gramps_id``, by Gramps ID."""
+    return {
+        str(edit["gramps_id"])
+        for edit in parsed.edits
+        if edit.get("field") == document.REMOVE_EVENT and str(edit["event"]) == event_gramps_id
+    }
+
+
+def _event_references(database: typing.Any, event: typing.Any) -> tuple[str, ...]:
+    """An event's own citations, notes and place: public by Gramps ID, private withheld.
+
+    ⛔ Each fetch through ``_public``. They do not block a delete: the event
+    points at them, and nothing in them points back.
+    """
+    shown: list[str] = []
+    for handle in event.get_citation_list() or []:
+        citation = _public(database.get_citation_from_handle(handle))
+        shown.append(
+            "citation " + (str(citation.get_gramps_id()) if citation else WITHHELD_REFERENCE)
+        )
+    for handle in event.get_note_list() or []:
+        note = _public(database.get_note_from_handle(handle))
+        shown.append("note " + (str(note.get_gramps_id()) if note else WITHHELD_REFERENCE))
+    place_handle = event.get_place_handle()
+    if place_handle:
+        place = _public(database.get_place_from_handle(place_handle))
+        shown.append("place " + (str(place.get_gramps_id()) if place else WITHHELD_REFERENCE))
+    return tuple(shown)
+
+
+def _still_in_use(gramps_id: str) -> str:
+    """⛔ The generic delete refusal (OQ-5): no referrer, no count. The writer's twin is bound."""
+    return f"delete_event on {gramps_id}: this event is still in use and cannot be deleted"
+
+
+def _link_edit_state(
+    database: typing.Any,
+    parsed: document.Graph,
+    edit: dict[str, typing.Any],
+    targets: dict[str, typing.Any],
+    *,
+    bound: bool,
+) -> document.EditState:
+    """What the tree says about one link edit (plan G4). ⛔ ``problem`` is value-free.
+
+    ``targets`` holds the GATED record each edit names, and the gated event a
+    share or removal names under ``<edit id>:event``. A missing or private one
+    is refused by ``Resolution.refusal`` before any edit problem, so an edit
+    whose event did not resolve gets an empty state here.
+    """
+    local, gramps_id, field_name = str(edit["id"]), str(edit["gramps_id"]), str(edit["field"])
+    record = targets[local]
+
+    def state(**fields: typing.Any) -> document.EditState:
+        return document.EditState(local_id=local, gramps_id=gramps_id, field=field_name, **fields)
+
+    if field_name == document.DELETE_EVENT:
+        return _delete_state(database, parsed, edit, record, state, bound=bound)
+    event = targets.get(local + document.LINKED_SUFFIX)
+    if event is None:
+        return state()
+    event_id = str(edit["event"])
+    handle = event.get_handle()
+    if field_name == document.SHARE_EVENT:
+        held = 0
+        for ref in record.get_event_ref_list():
+            held += 1
+            if _public(ref) is None:
+                continue
+            if ref.ref == handle:
+                return state(problem=f"share_event on {gramps_id}: it is already on {event_id}")
+        participants, hidden = _participants_shown(database, event)
+        slot = _vital_slot(event)
+        # ⭐ The create path's slot rule, mirrored (writer, events loop): a
+        # Birth or Death fills the slot only when ``get_birth_ref()`` (or
+        # ``get_death_ref()``) is None, which Gramps 6.0.8 answers from the
+        # slot's index: None unless ``0 <= index < len(event_ref_list)``.
+        # ⚠️ Read as the INDEX, so whether a reference fills the slot is known
+        # without reading that reference, which may be private.
+        if slot and 0 <= _slot_index(record, slot) < held:
+            slot = ""
+        return state(
+            role=document.share_role_shown(edit["role"]),
+            slot=slot,
+            participants=participants,
+            hidden_participants=hidden,
+        )
+
+    # A removal: the person's PUBLIC references to the event. The index counts
+    # every reference, private ones included: it is the writer's position.
+    candidates: list[tuple[int, typing.Any]] = []
+    index = -1
+    for ref in record.get_event_ref_list():
+        index += 1
+        if _public(ref) is None:
+            continue
+        if ref.ref == handle:
+            candidates.append((index, ref))
+    if bound:
+        candidates = [pair for pair in candidates if _digest(pair[1]) == edit[document.MATCHED]]
+        if len(candidates) != 1:
+            return state(
+                problem=(
+                    f"remove_event on {gramps_id}: the reference to {event_id} this proposal "
+                    "matched has changed or is gone"
+                )
+            )
+    elif not candidates:
+        # ⛔ The C2 private-name ruling: a private reference is never revealed.
+        return state(
+            problem=f"remove_event on {gramps_id}: it matches no event reference to {event_id}"
+        )
+    elif len(candidates) > 1:
+        return state(
+            problem=(
+                f"remove_event on {gramps_id}: it matches {len(candidates)} references to "
+                f"{event_id}, so which one to remove is ambiguous"
+            )
+        )
+    index, ref = candidates[0]
+    slot = ""
+    if index == _slot_index(record, "birth"):
+        slot = "birth"
+    elif index == _slot_index(record, "death"):
+        slot = "death"
+    left, hidden = _left_on_event(database, parsed, event, event_id, targets)
+    return state(
+        role=_text(ref.get_role()),
+        slot=slot,
+        matched=_digest(ref),
+        index=index,
+        references=_name_references(database, ref),
+        left_on_event=left,
+        left_hidden=hidden,
+    )
+
+
+def _left_on_event(
+    database: typing.Any,
+    parsed: document.Graph,
+    event: typing.Any,
+    event_id: str,
+    targets: dict[str, typing.Any],
+) -> tuple[tuple[str, ...], bool]:
+    """Who is on an event after every link edit of this graph (G4-2), public only.
+
+    ⭐ **Shares count**: a move (share to one person, remove from another) leaves
+    the event with the person it was shared with, and saying "nobody" would be
+    false. ⛔ A private record, or a private reference, is never named; whether
+    one remains is the second value, for the owner's dialog only.
+    """
+    removed = _removed_from(parsed, event_id)
+    shown: list[str] = []
+    hidden = False
+    for referrer in _event_referrers(database, event):
+        if referrer.gramps_id is None:
+            hidden = True
+            continue
+        roles = list(referrer.roles)
+        if referrer.kind == "person" and referrer.gramps_id in removed and roles:
+            roles.pop(0)
+        if referrer.private:
+            hidden = True
+        if roles:
+            shown.append(f"{referrer.gramps_id}  {referrer.shown} ({', '.join(roles)})")
+    for edit in parsed.edits:
+        if edit.get("field") != document.SHARE_EVENT or str(edit["event"]) != event_id:
+            continue
+        person = targets.get(str(edit["id"]))
+        if person is None:
+            continue
+        shown.append(
+            f"{person.get_gramps_id()}  {_person_display(person, database)} "
+            f"({document.share_role_shown(edit['role'])}, shared by this proposal)"
+        )
+    return tuple(shown), hidden
+
+
+def _delete_state(
+    database: typing.Any,
+    parsed: document.Graph,
+    edit: dict[str, typing.Any],
+    event: typing.Any,
+    state: typing.Callable[..., document.EditState],
+    *,
+    bound: bool,
+) -> document.EditState:
+    """``delete_event`` (G4-1): refused while any reference remains, net of this graph's removals.
+
+    ⭐ **Counts references, public and private** (r1 finding 1). A family always
+    remains; a private person always remains; a public person remains while any
+    reference of theirs to the event remains after this graph's one bound
+    removal. ⛔ **Referrers are named only when every remaining reference is
+    public on a public record**; otherwise the refusal is ``_still_in_use``'s,
+    naming nothing (OQ-5, the owner's ruling).
+    """
+    gramps_id = str(edit["gramps_id"])
+    try:
+        referrers = _event_referrers(database, event)
+    except Exception:
+        return state(
+            problem=(
+                f"delete_event on {gramps_id}: what refers to it could not be read, so it "
+                "is not deleted"
+            )
+        )
+    removed = _removed_from(parsed, gramps_id)
+    remaining: list[str] = []
+    private_remains = False
+    removals_first = False
+    for referrer in referrers:
+        if referrer.gramps_id is None:
+            private_remains = True
+            remaining.append("")
+            continue
+        count = len(referrer.roles) + referrer.private
+        if referrer.kind == "person" and referrer.gramps_id in removed and referrer.roles:
+            count -= 1
+            removals_first = True
+        if count > 0:
+            remaining.append(f"{referrer.gramps_id} ({referrer.kind})")
+            if referrer.private:
+                private_remains = True
+    if remaining:
+        if private_remains:
+            return state(problem=_still_in_use(gramps_id))
+        return state(
+            problem=(
+                f"delete_event on {gramps_id}: it is still referred to by "
+                + ", ".join(remaining)
+                + "; remove those references first"
+            )
+        )
+    digest = _digest(event)
+    if bound and digest != edit[document.MATCHED]:
+        return state(
+            problem=f"delete_event on {gramps_id}: the event this proposal matched has changed"
+        )
+    return state(
+        matched=digest,
+        references=_event_references(database, event),
+        removals_first=removals_first,
     )
 
 
