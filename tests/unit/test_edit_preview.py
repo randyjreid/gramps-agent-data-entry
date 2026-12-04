@@ -494,11 +494,49 @@ def remove_edit(**fields: Any) -> dict[str, Any]:
     return edit
 
 
+def date_edit(**fields: Any) -> dict[str, Any]:
+    """C2 PR 2: an event's date."""
+    edit: dict[str, Any] = dict(
+        id="x5", gramps_id="E7001", field="date", was="1880", now="12 Mar 1880"
+    )
+    edit.update(fields)
+    return edit
+
+
+def place_edit(**fields: Any) -> dict[str, Any]:
+    """C2 PR 2: an event's place, by place Gramps ID."""
+    edit: dict[str, Any] = dict(id="x6", gramps_id="E7001", field="place", was="", now="P7001")
+    edit.update(fields)
+    return edit
+
+
+def description_edit(**fields: Any) -> dict[str, Any]:
+    """C2 PR 2: an event's description."""
+    edit: dict[str, Any] = dict(
+        id="x7", gramps_id="E7001", field="description", was="", now="occupation: weaver"
+    )
+    edit.update(fields)
+    return edit
+
+
+def prepend_edit(**fields: Any) -> dict[str, Any]:
+    """C2 PR 2: text put at the top of a note (N1)."""
+    edit: dict[str, Any] = dict(
+        id="x8", gramps_id="N7001", field="prepend", was="b" * 64, now="SUPERSEDED: see below."
+    )
+    edit.update(fields)
+    return edit
+
+
 EXAMPLE_EDIT = dict(
     given=given_edit,
     surname=surname_edit,
     add_alternate_name=add_edit,
     remove_alternate_name=remove_edit,
+    date=date_edit,
+    place=place_edit,
+    description=description_edit,
+    prepend=prepend_edit,
 )
 """One example edit per declared field. ⛔ A field declared without an example
 fails ``test_e4a_every_declared_field_renders_a_line``, so a field added later
