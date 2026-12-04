@@ -196,6 +196,12 @@ def test_g4_4_delete_round_trips_with_its_handle_and_gramps_id(
     """The D7 shape: remove the only reference, then delete, in one graph."""
     log = Log()
     tree = world(log)
+    # ⭐ Every part of the event carries a value, so a restore payload that
+    # dropped one would not compare equal (a negative control found the empty
+    # description hid exactly that).
+    tree.events["H_E1"].description = "an invented census row"
+    tree.events["H_E1"].citation_list.append("H_C7")
+    tree.events["H_E1"].place = "H_L7"
     before = snapshot(tree)
     result = write(monkeypatch, log, tree, dict(edits=[remove(tree), delete(tree)]))
     assert "H_E1" not in tree.events
