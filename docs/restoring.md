@@ -336,3 +336,25 @@ nothing else uses.
 
 If the backup recorded in the same file predates the write and nothing else has changed the tree
 since, restoring that backup (steps 1 to 7 above) is the exact alternative.
+
+## Undoing a link change by hand
+
+A proposal made with `propose_links` shares events, removes people's references to events, and
+deletes events. Its completed undo record holds `edited_existing` (the people changed),
+`deleted_existing` (the events deleted) and `edits`, one entry per change **in the order the write
+applied them**: for each person, its shares, then its removals from the highest position down; then
+every delete, last.
+
+**Work through `edits` from the LAST entry to the FIRST**, so every recorded position is the one the
+tree had at that step. A move (a share and a removal) is therefore undone removal first, then share.
+Positions count from 0 in the person's list of event references, as Gramps' Events tab lists them.
+
+| `field` | What to do |
+| --- | --- |
+| `delete_event` | Re-create the event from `restore.event`, which holds the whole event as Gramps stored it: its handle, its Gramps ID, type, date, description, place, citations, notes and attributes. In Gramps' own interpreter, `json_utils.data_to_object(restore.event)` rebuilds it and `add_event(event, trans, set_gid=False)` puts it back with its handle and Gramps ID. Re-entering it by hand in the Events view gives the same record under a new handle |
+| `remove_event` | Open the person named by `gramps_id`. Put the reference in `restore.ref` back (the event, the role, its privacy and its own citations and notes) **at position `restore.index`**, then set the person's birth and death events back to the positions `restore.birth_ref_index` and `restore.death_ref_index` (`-1` means none) |
+| `share_event` | Open the person. The reference at position `restore.index` should be the one in `restore.ref`. If it is, remove it, and if `restore.slot` is `birth` or `death` the person had no birth (or death) event before: leave them with none. If it is not, the tree has changed since the write: stop, and do not guess |
+
+⚠️ **An event's citations, notes and place are untouched by a delete or a removal.** The dialog said
+they stay in the tree. A removed reference's own citations and notes are inside `restore.ref`, and
+come back with it.
