@@ -299,10 +299,10 @@ see the next section.
 
 ## Undoing an edit by hand
 
-A proposal made with `propose_edit` changes fields of people already in the tree. Its completed undo
-record in `.gramps-live-api-undo\` holds two things you need:
+A proposal made with `propose_edit` changes fields of people, events and notes already in the tree.
+Its completed undo record in `.gramps-live-api-undo\` holds two things you need:
 
-- `edited_existing`: the Gramps IDs of the people it changed;
+- `edited_existing`: the Gramps IDs of the people, events and notes it changed;
 - `edits`: one entry per changed field, **in the order the write applied them**, each with `field`,
   `before`, `after` and a `restore` payload.
 
@@ -310,7 +310,10 @@ There is no undo tool. Reverse it by hand in Gramps, in this order.
 
 **1. Work through `edits` from the LAST entry to the FIRST.** The order matters: positions in a
 person's list of alternate names were recorded as they stood at each step. For each entry, open the
-person named by `gramps_id` and, depending on `field`:
+record named by `gramps_id` and do what the table says for its `field`. **The `field` also says which
+kind of record to open**, because a person, an event and a note can share one Gramps ID: `given`,
+`surname`, `add_alternate_name` and `remove_alternate_name` are on a person; `date`, `place` and
+`description` on an event; `prepend` on a note.
 
 | `field` | What to do |
 | --- | --- |
@@ -318,6 +321,10 @@ person named by `gramps_id` and, depending on `field`:
 | `given` | Set the primary name's given name back to `restore.before` |
 | `add_alternate_name` | Look at the alternate name at position `restore.index` (counting from 0). It should be the name in `after`. If it is, delete it. If it is not, the tree has changed since the write: stop, and do not guess |
 | `remove_alternate_name` | Add the name back, with every part shown in `before`, and **move it to position `restore.index`** (counting from 0) so the list is in its old order. `restore.name` holds the whole name as Gramps stored it, including the citations and notes it pointed to; give it those again |
+| `date` | Set the event's date back to `before`. An empty `before` means the event had no date: clear it. `restore.date` holds the whole date as Gramps stored it (quality, modifier, calendar), if `before` alone is not enough |
+| `place` | Set the event's place back to the place whose Gramps ID is `restore.gramps_id`. An empty one means the event had no place: remove it |
+| `description` | Set the event's description back to `restore.before` (empty means no description) |
+| `prepend` | Open the note. Its type should be the one in `restore.type`; if it is not, stop. Set its text back to `restore.styledtext.string`, which is the whole text as it was, and re-apply any formatting listed in `restore.styledtext.tags` |
 
 **2. Then delete every record listed under `created`.** A proposal can create records too, for
 example a citation of a new married name. Those are reversed the way any created record is: delete

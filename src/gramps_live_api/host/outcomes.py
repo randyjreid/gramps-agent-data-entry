@@ -71,6 +71,10 @@ COMMITS_NOT_RECORDED = "commits-not-recorded"
 JOURNAL_NOT_FOUND = "journal-not-found"
 STALE = "stale"
 """An edit's expectation about the tree failed after the dialog (C2 PR 1)."""
+DATE_UNREADABLE = "date-unreadable"
+"""A date EDIT the writer cannot read as a date, refused before the backup (C2 PR 2)."""
+DATE_UNCHANGED = "date-unchanged"
+"""A date EDIT whose stored form is the date already there, refused before the backup."""
 
 DIRECTORY = "outcomes"
 """Under the host's state directory. ⚠️ Not inside the tree: an ended record

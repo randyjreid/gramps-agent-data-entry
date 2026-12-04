@@ -1075,6 +1075,15 @@ _EDIT_EXAMPLES: dict[str, dict[str, Any]] = dict(
         type="Also Known As",
         matched="a" * 64,
     ),
+    # C2 PR 2: the event and note fields.
+    date=dict(id="x1", gramps_id="E7001", field="date", was="1880", now="12 Mar 1880"),
+    place=dict(id="x1", gramps_id="E7001", field="place", was="", now="P7001"),
+    description=dict(
+        id="x1", gramps_id="E7001", field="description", was="", now="occupation: weaver"
+    ),
+    prepend=dict(
+        id="x1", gramps_id="N7001", field="prepend", was="b" * 64, now="SUPERSEDED.\nSee N7002."
+    ),
 )
 
 _EDIT_RENDERED_KEYS: dict[str, tuple[str, ...]] = dict(
@@ -1082,6 +1091,10 @@ _EDIT_RENDERED_KEYS: dict[str, tuple[str, ...]] = dict(
     surname=("now",),
     add_alternate_name=("given", "surname", "type"),
     remove_alternate_name=("type",),
+    date=("now",),
+    place=("now",),
+    description=("now",),
+    prepend=("now",),
 )
 """The edit keys whose value the dialog prints. A removal's ``given`` and
 ``surname`` are compared, never printed: its line shows the TREE's parts."""

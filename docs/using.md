@@ -382,11 +382,13 @@ build has no console. `document_status` says only that it failed, never why.
 > ⛔ **If something did go wrong, [`docs/restoring.md`](restoring.md) is the procedure.** Read it
 > before you touch anything, and in particular before you delete anything.
 
-### Changing names of people already in the tree: `propose_edit`
+### Changing records already in the tree: `propose_edit`
 
 `propose_document` never changes a record that is already in your tree. `propose_edit` does, for
-named fields of a person's names: the primary name's given name and surname, adding an alternate
-name, and removing one. It is approved in the same dialog, through `approve_document`.
+named fields only: a person's primary given name and surname, adding an alternate name, and removing
+one; an event's date, place and description; and text put at the top of a note (to mark it
+superseded or amend it, with the existing text kept below). It is approved in the same dialog,
+through `approve_document`.
 
 - The dialog shows a section **EDITING EXISTING** first, with each person read from the tree and one
   line per change, `before -> after`. The before-value is what the tree holds, never what the agent
@@ -399,7 +401,16 @@ name, and removing one. It is approved in the same dialog, through `approve_docu
   says how to reverse it.
 - A private person, or a private name, is never changed. A private alternate name is not visible to
   `propose_edit` at all.
-- `document_status` reports `edited`: the people whose names were changed.
+- An edited event is shared, so the dialog names every person and family on it, with their role.
+  If one of them is private it is not named; the dialog says that one exists.
+- A new date is read by Gramps when you approve, and the dialog shows the form Gramps will store. A
+  date Gramps cannot read as a date is refused rather than stored as text, and so is one that would
+  store exactly the date the event already has.
+- A new place is named by its Gramps ID and shown as the tree holds it. A place that is private, or
+  not in the tree, is refused.
+- A note's new text and its existing text are both shown in full, with their spacing as it is. A tab
+  in the existing text is shown as a space, and the dialog says so; the tree keeps it.
+- `document_status` reports `edited`: the people, events and notes that were changed.
 
 ## Why `check` refuses a locked tree
 

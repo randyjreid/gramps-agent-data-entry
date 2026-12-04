@@ -955,13 +955,161 @@ def _edit_states(
     as private or missing first, by ``Resolution.refusal``'s order.
     """
     states: list[document.EditState] = []
+    # ⭐ One participant read per event, however many of its fields are edited.
+    shared: dict[str, tuple[tuple[str, ...], bool]] = {}
     for edit in parsed.edits:
         local = str(edit["id"])
-        person = targets.get(local)
-        if person is None:
+        record = targets.get(local)
+        if record is None:
             continue
-        states.append(_edit_state(database, edit, person, bound=bound))
+        kind = document.EDIT_FIELDS[str(edit["field"])]
+        if kind == "event":
+            gramps_id = str(edit["gramps_id"])
+            if gramps_id not in shared:
+                shared[gramps_id] = _participants_shown(database, record)
+            states.append(_event_edit_state(database, edit, record, shared[gramps_id]))
+        elif kind == "note":
+            states.append(_note_edit_state(edit, record))
+        else:
+            states.append(_edit_state(database, edit, record, bound=bound))
     return tuple(states)
+
+
+def _participants_shown(database: typing.Any, event: typing.Any) -> tuple[tuple[str, ...], bool]:
+    """Every PUBLIC participant as the dialog names it, and whether one is private.
+
+    ⭐ **Every one, not the first 25**: the owner is agreeing to change an event
+    these records share, so the list is not capped the way a read's is.
+    """
+    rows, hidden = _participant_rows(database, event)
+    shown = tuple(
+        f"{match.gramps_id}  {match.display} ({match.detail.get('role')})" for _, match in rows
+    )
+    return shown, hidden
+
+
+def _event_date(event: typing.Any) -> str:
+    """An event's date exactly as ``read_record`` shows it, ``""`` for none.
+
+    ⛔ ``_event_detail``'s form, and the writer's ``_date_of`` is its twin, bound
+    by test (plan C2, E8).
+    """
+    date = event.get_date_object()
+    return str(date) if date is not None and not date.is_empty() else ""
+
+
+def _event_description(event: typing.Any) -> str:
+    """An event's description as ``read_record`` shows it. The writer's twin is bound."""
+    return str(event.get_description() or "")
+
+
+def _note_digest(note: typing.Any) -> str:
+    """⛔ The SHA-256 hex of a PUBLIC note's whole text, what ``prepend``'s ``was`` is.
+
+    ``read_record`` shows it as ``text_sha256``; the writer's ``_note_digest`` is
+    its twin, bound by test. A digest reveals nothing of the text (plan OQ-8).
+    """
+    import hashlib
+
+    return hashlib.sha256(str(note.get() or "").encode("utf-8")).hexdigest()
+
+
+def _event_edit_state(
+    database: typing.Any,
+    edit: dict[str, typing.Any],
+    event: typing.Any,
+    shared: tuple[tuple[str, ...], bool],
+) -> document.EditState:
+    """What the tree says about one ``date``, ``place`` or ``description`` edit (PR 2).
+
+    ⛔ **``problem`` names the edit field and Gramps IDs only, never a value**
+    (C2 PR 1, /code-review r1): it reaches the ended record and host.log. The
+    tree's current value rides in ``current``, for the agent only.
+    """
+    local, gramps_id, field_name = str(edit["id"]), str(edit["gramps_id"]), str(edit["field"])
+    participants, hidden = shared
+
+    def state(**fields: typing.Any) -> document.EditState:
+        return document.EditState(
+            local_id=local,
+            gramps_id=gramps_id,
+            field=field_name,
+            participants=participants,
+            hidden_participants=hidden,
+            **fields,
+        )
+
+    stale = f"{field_name} on {gramps_id}: the tree no longer holds the value this edit expects"
+    if field_name == "date":
+        current = _event_date(event)
+    elif field_name == "description":
+        current = _event_description(event)
+    else:
+        current_place = None
+        handle = event.get_place_handle()
+        if handle:
+            held = database.get_place_from_handle(handle)
+            current_place = _public(held)
+            if held is not None and current_place is None:
+                # ⛔ **Never applied, and refused GENERICALLY** (owner's ruling, 4
+                # Dec 2026, on the C2 PR 2 build): naming the place, or saying it
+                # is private, would tell the agent a private place is linked to
+                # this event -- the leak ruling 2 closed for private names.
+                # ``read_record`` shows this event's ``place_id`` as "".
+                return state(problem=document.place_not_editable(gramps_id))
+        current = str(current_place.get_gramps_id()) if current_place is not None else ""
+        if current != edit["was"]:
+            return state(before=current, current=current, problem=stale)
+        wanted = str(edit["now"])
+        existed, destination = _by_gramps_id(database, "place", wanted)
+        if not existed:
+            return state(
+                problem=f"place on {gramps_id}: the new place {wanted} is not in the open tree"
+            )
+        if destination is None:
+            return state(
+                problem=(
+                    f"place on {gramps_id}: the new place {wanted} is marked private in this "
+                    "tree, and a private record cannot be written to"
+                )
+            )
+        shown_before = (
+            f"{current}  {_display_of(database, 'place', current_place)}"
+            if current_place is not None
+            else ""
+        )
+        return state(
+            before=shown_before,
+            after=f"{destination.get_gramps_id()}  {_display_of(database, 'place', destination)}",
+        )
+    if current != edit["was"]:
+        return state(before=current, current=current, problem=stale)
+    return state(before=current)
+
+
+def _note_edit_state(edit: dict[str, typing.Any], note: typing.Any) -> document.EditState:
+    """What the tree says about one ``prepend`` (PR 2, N1).
+
+    ⛔ **The note's text never goes into ``problem`` or ``current``**: a note can
+    be long and personal. A stale one names the edit, the field and the Gramps
+    ID, and tells the agent the CURRENT DIGEST, which reveals nothing.
+    """
+    local, gramps_id = str(edit["id"]), str(edit["gramps_id"])
+    digest = _note_digest(note)
+    if digest != edit["was"]:
+        return document.EditState(
+            local_id=local,
+            gramps_id=gramps_id,
+            field=document.PREPEND,
+            current=digest,
+            problem=(
+                f"prepend on {gramps_id}: the note's text is no longer the text this edit "
+                "expects (its text_sha256 differs)"
+            ),
+        )
+    return document.EditState(
+        local_id=local, gramps_id=gramps_id, field=document.PREPEND, before=str(note.get() or "")
+    )
 
 
 def _edit_state(
@@ -1279,8 +1427,9 @@ def _by_gramps_id(database: typing.Any, kind: str, gramps_id: str) -> tuple[bool
             obj = database.get_citation_from_gramps_id(gramps_id)
             return obj is not None, _public(obj)
         if kind == "note":
-            # ⭐ For ``read_record`` only. ``resolve_nodes`` never asks for a
-            # note, so the write path cannot reach this branch.
+            # ⭐ For ``read_record`` and, since C2 PR 2, for a ``prepend`` edit's
+            # target through ``resolve_nodes``: a note is never ATTACHED to, but
+            # an edit reaches it here so a private note is refused by name.
             obj = database.get_note_from_gramps_id(gramps_id)
             return obj is not None, _public(obj)
     except Exception:
@@ -2308,6 +2457,16 @@ def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record
                 ("children", _family_children(database, obj)),
             ),
         )
+    if kind == "note":
+        # ⭐ The digest a ``prepend`` edit's ``was`` must carry (plan C2, OQ-8).
+        # It reveals nothing of the text, and the display is unchanged.
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            detail={"text_sha256": _note_digest(obj)},
+        )
     return reads.Record(found=True, kind=kind, gramps_id=gramps_id, display=display)
 
 
@@ -2402,11 +2561,12 @@ def _place_name(place: typing.Any) -> str:
 def _event_detail(database: typing.Any, event: typing.Any) -> dict[str, str | int | bool]:
     """An event's own fields, every one already plain text."""
     place = _place_of(database, event)
-    date = event.get_date_object()
+    # ⭐ ``date`` and ``description`` through the SAME functions an edit compares
+    # against, so what an agent copies from here is what ``was`` is checked by.
     return {
         "type": _text(event.get_type()),
-        "date": str(date) if date is not None and not date.is_empty() else "",
-        "description": str(event.get_description() or ""),
+        "date": _event_date(event),
+        "description": _event_description(event),
         "place_id": str(place.get_gramps_id()) if place is not None else "",
     }
 
@@ -2462,8 +2622,24 @@ def _participants_of(database: typing.Any, event: typing.Any) -> reads.Found:
     empty list reads as *nobody else is on this event*, which is exactly the
     answer a caller deletes a shared event on.
     """
+    rows, _hidden = _participant_rows(database, event)
+    return reads.bound(rows)
+
+
+def _participant_rows(
+    database: typing.Any, event: typing.Any
+) -> tuple[list[tuple[bool, reads.Match]], bool]:
+    """``_participants_of``'s rows, and whether any participant was left out as private.
+
+    ⭐ **The second value is for the owner's dialog only** (plan C2, E10, OQ-11):
+    an edited event is shared, and "these are the participants" would be false
+    if one were private. It says only THAT one exists, never who: a private
+    record, or a public one whose only reference to this event is private,
+    are both counted the same way and neither is read past its gate.
+    """
     handle = event.get_handle()
-    rows = []
+    rows: list[tuple[bool, reads.Match]] = []
+    hidden = False
     seen = set()
     for class_name, other in database.find_backlink_handles(handle):
         if (class_name, other) in seen:
@@ -2478,6 +2654,7 @@ def _participants_of(database: typing.Any, event: typing.Any) -> reads.Found:
         else:
             continue
         if record is None:
+            hidden = True
             continue
         role = None
         for ref in record.get_event_ref_list():
@@ -2487,6 +2664,9 @@ def _participants_of(database: typing.Any, event: typing.Any) -> reads.Found:
                 role = _text(ref.get_role())
                 break
         if role is None:
+            # ⭐ A backlink with no PUBLIC reference behind it: the reference
+            # joining this record to the event is private.
+            hidden = True
             continue
         shown = (
             _person_display(record, database)
@@ -2496,7 +2676,7 @@ def _participants_of(database: typing.Any, event: typing.Any) -> reads.Found:
         rows.append(
             (False, reads.Match(str(record.get_gramps_id()), shown, {"kind": what, "role": role}))
         )
-    return reads.bound(rows)
+    return rows, hidden
 
 
 # ---------------------------------------------------------------------------

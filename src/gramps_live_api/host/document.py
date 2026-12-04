@@ -287,16 +287,56 @@ EDIT_FIELDS: dict[str, str] = dict(
     surname="person",
     add_alternate_name="person",
     remove_alternate_name="person",
+    date="event",
+    place="event",
+    description="event",
+    prepend="note",
 )
 """⭐ **The ONE declaration of which fields an edit may change**, and the kind of
 record each field belongs to (plan C2).
 
 ⛔ **The field decides the kind**, so a Gramps ID in an edit can never be
 ambiguous between kinds. A field not declared here is refused by name, listing
-these. PR 2 adds the event and note fields here and nowhere else."""
+these. PR 1 declared the person fields; PR 2 added the event and note fields
+here and nowhere else."""
 
-SCALAR_EDIT_FIELDS: tuple[str, ...] = ("given", "surname")
-"""The fields that carry ``was`` and ``now``: one value replaced by another."""
+SCALAR_EDIT_FIELDS: tuple[str, ...] = (
+    "given",
+    "surname",
+    "date",
+    "place",
+    "description",
+    "prepend",
+)
+"""The fields that carry ``was`` and ``now``: one value replaced by another.
+
+⚠️ ``prepend`` is one, with two differences ``parse`` names: its ``was`` is the
+SHA-256 of the note's current text (so any non-empty ``now`` is a change), and
+its ``now`` may hold line breaks between lines (plan C2, rule W)."""
+
+EVENT_EDIT_FIELDS: tuple[str, ...] = ("date", "place", "description")
+"""The fields of an EVENT an edit changes (plan C2, PR 2)."""
+
+PREPEND = "prepend"
+"""A note's one edit: text put at the top, the existing text kept below it (N1).
+
+⛔ **"Retire" is this** (E13): no note-type change and no deletion."""
+
+PREPEND_JOIN = "\n\n"
+"""What the writer puts between the new text and the existing text (E12)."""
+
+
+def place_not_editable(gramps_id: str) -> str:
+    """⛔ The refusal for a place edit on an event whose CURRENT place is private.
+
+    **Generic by ruling** (owner, 4 Dec 2026): no place ID, and no word that the
+    place is private or that one is linked, the principle of the earlier ruling
+    for private names. The writer's ``_place_not_editable`` is its twin, bound by
+    test. A private DESTINATION is still refused by name (BR-1): the agent
+    named it.
+    """
+    return f"place on {gramps_id}: this event's place cannot be edited"
+
 
 ADD_NAME = "add_alternate_name"
 REMOVE_NAME = "remove_alternate_name"
@@ -309,6 +349,10 @@ EDIT_KEYS: dict[str, frozenset[str]] = dict(
     surname=_SCALAR_KEYS,
     add_alternate_name=_NAME_KEYS,
     remove_alternate_name=_NAME_KEYS,
+    date=_SCALAR_KEYS,
+    place=_SCALAR_KEYS,
+    description=_SCALAR_KEYS,
+    prepend=_SCALAR_KEYS,
 )
 """⛔ **Exactly the keys each field's edit accepts, as the AGENT sends it.** The
 ``NODE_KEYS`` doctrine: anything else is refused by name, and a missing key is
@@ -324,7 +368,14 @@ the proposal saw (plan C2, review r3 finding 1 and r4 finding 2)."""
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
-EDIT_LABELS: dict[str, str] = dict(given="given name", surname="surname")
+EDIT_LABELS: dict[str, str] = dict(
+    given="given name",
+    surname="surname",
+    date="date",
+    place="place",
+    description="description",
+    prepend="note text",
+)
 """How a scalar field is named in the dialog and the caller's preview."""
 
 WRITE_WHITESPACE = string.whitespace
@@ -437,7 +488,8 @@ class EditState:
     tree data beyond Gramps IDs (C2 PR 1, /code-review r1)."""
 
     current: str | None = None
-    """For a stale ``given`` or ``surname``: the value the tree holds now.
+    """For a stale scalar edit: the value the tree holds now, in ``read_record``'s
+    form (for ``prepend``, the current text's digest, never the text).
 
     ⚠️ **For the AGENT only**, through ``Resolution.unappliable_for_agent`` and
     ``/resolve``. The target already passed the privacy gate, so it is a value
@@ -452,6 +504,29 @@ class EditState:
     references: tuple[str, ...] = ()
     """For a removal: its citations and notes, each a public Gramps ID or the
     withheld marker. ⛔ Never a private ID (review r4 finding 3)."""
+
+    after: str = ""
+    """For a ``place`` edit: the NEW place as the tree shows it (``P.. display``).
+
+    Read from the tree, never from the graph, the way ``before`` is."""
+
+    stored: str | None = None
+    """For a ``date`` edit: the WRITER's stored form of ``now``, ``str(parsed)``.
+
+    ⛔ **Set only by the plugin, from ``writer._gramps_date``** (plan C2, OQ-7):
+    ``src/`` cannot parse a date. ``None`` means no verdict was obtained, and the
+    plugin refuses a date edit before the dialog in that case (fail closed)."""
+
+    participants: tuple[str, ...] = ()
+    """For an EVENT edit: every PUBLIC person and family on the event, with role.
+
+    ⛔ Through ``_participants_of``'s gates, so a private one is never named."""
+
+    hidden_participants: bool = False
+    """For an EVENT edit: a private participant or a private reference exists.
+
+    ⛔ **The owner's dialog only** (plan E10, OQ-11). ``/resolve`` sends only
+    reasons and digests, so this never reaches an agent-facing wire."""
 
 
 @dataclass(frozen=True)
@@ -1584,6 +1659,21 @@ def _written_whitespace(value: str) -> str | None:
     return None
 
 
+def _prepended_whitespace(value: str) -> str | None:
+    """⛔ Rule W for ``prepend``: line breaks BETWEEN lines, and each line obeys W.
+
+    A note's text has lines, so ``\\n`` is allowed between them (plan C2); a
+    break at either end would put a blank line the owner cannot see as such.
+    """
+    if value.startswith("\n") or value.endswith("\n"):
+        return "begins or ends with a line break"
+    for line in value.split("\n"):
+        problem = _written_whitespace(line)
+        if problem is not None:
+            return "has a line that " + problem
+    return None
+
+
 def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
     """⛔ Every parse rule for ``edits`` (plan C2), each a refusal naming the edit.
 
@@ -1654,12 +1744,16 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                     f"{where} sets {field_name!r} to nothing. Clearing a field is not "
                     "something an edit does; 'now' must hold the new value."
                 )
-            if now == was:
+            # ⭐ ``prepend``'s ``was`` is a digest, so any non-empty ``now`` is a
+            # change (plan C2, review r2 finding 5).
+            if field_name != PREPEND and now == was:
                 raise GraphInvalid(
                     f"{where} would not change {field_name!r}: 'now' equals 'was'. "
                     "Leave the edit out."
                 )
-            problem = _written_whitespace(now)
+            problem = (
+                _prepended_whitespace(now) if field_name == PREPEND else _written_whitespace(now)
+            )
             if problem is not None:
                 raise GraphInvalid(
                     f"{where}'s 'now' {problem}, so the approval dialog would show "
@@ -1964,6 +2058,88 @@ def _references_line(references: Sequence[str]) -> str:
     )
 
 
+SHOWN_AS_SPACE = "\t\r\x0b\x0c"
+"""Whitespace a note may hold that the dialog cannot print: each is a ``Cc``
+character the render guard refuses. Shown as one space each, and SAID so."""
+
+SPACING_NOTICE = (
+    "(this text holds tabs or other control spacing; each is shown here as one "
+    "space, and the tree keeps them exactly as they are)"
+)
+
+
+def _wrap_exact(text: str, indent: str) -> tuple[list[str], bool]:
+    """``text`` as lines that fit, **without collapsing any whitespace** (plan C2, r3 note).
+
+    ⭐ Runs of spaces, leading spaces and blank lines are kept: a line too long
+    is cut after a space (the space stays at the end of the earlier line) or,
+    with no space to cut at, at the width. Removing ``indent`` and joining a
+    line's pieces gives the line back exactly. ⚠️ ``_wrap`` drops the space at
+    every break, which is fine for prose the tool composed and wrong for a note
+    the owner is agreeing to keep unchanged.
+
+    Returns the lines and whether any character was shown as a space (a tab or
+    other control spacing, which the render guard would refuse).
+    """
+    width = max(20, WRAP_AT - len(indent))
+    replaced = any(character in text for character in SHOWN_AS_SPACE)
+    for character in SHOWN_AS_SPACE:
+        text = text.replace(character, " ")
+    out: list[str] = []
+    for line in text.split("\n"):
+        if not line:
+            out.append(indent.rstrip())
+            continue
+        rest = line
+        while len(rest) > width:
+            cut = rest.rfind(" ", 0, width)
+            cut = width if cut <= 0 else cut + 1
+            out.append(indent + rest[:cut])
+            rest = rest[cut:]
+        out.append(indent + rest)
+    return out, replaced
+
+
+def _prepend_lines(edit: dict[str, Any], state: EditState | None) -> list[str]:
+    """A ``prepend``: the label line, the new text in full, the existing text in full.
+
+    ⛔ **Both texts render without collapsing whitespace** (plan C2, review r3
+    finding 2), so the owner reads what the tree will hold: the new text, a
+    blank line, then the existing text unchanged.
+    """
+    out = _wrap("note text: existing -> added + blank line + existing", "      ")
+    out.append("      adding at the top:")
+    added, _ = _wrap_exact(str(edit.get("now") or ""), "          ")
+    out.extend(added)
+    out.append("      the existing text, kept below it unchanged:")
+    if state is None:
+        out.append("          " + NOT_READ)
+        return out
+    kept, replaced = _wrap_exact(state.before, "          ")
+    out.extend(kept)
+    if replaced:
+        out.extend(_wrap(SPACING_NOTICE, "      "))
+    return out
+
+
+def _participant_lines(state: EditState | None) -> list[str]:
+    """Who is on an edited EVENT: it is shared, so the owner sees every public participant.
+
+    ⛔ **A private participant is never named**; when one exists the dialog says
+    so, because "these are the participants" would otherwise be false (OQ-11).
+    """
+    if state is None:
+        return []
+    out: list[str] = []
+    if state.participants:
+        out.extend(_wrap("on this event: " + ", ".join(state.participants), "      "))
+    elif not state.hidden_participants:
+        out.extend(_wrap("on this event: no one", "      "))
+    if state.hidden_participants:
+        out.extend(_wrap("also on this event: a record marked private, not named here", "      "))
+    return out
+
+
 def _edit_lines(edit: dict[str, Any], state: EditState | None, attached_to: Any) -> list[str]:
     """One edit's lines in the dialog. ⛔ **Every declared field renders one** (E4a).
 
@@ -1971,6 +2147,24 @@ def _edit_lines(edit: dict[str, Any], state: EditState | None, attached_to: Any)
     ``was``: the agent's claim about the tree is not what the owner checks.
     """
     field_name = str(edit.get("field"))
+    if field_name == PREPEND:
+        return _prepend_lines(edit, state)
+    if field_name == "date":
+        before = state.before if state is not None else NOT_READ
+        stored = state.stored if state is not None else None
+        # ⭐ The WRITER's stored form, from the plugin (plan C2, step 2): what
+        # the tree will hold, which is not always what was asked for.
+        return _wrap(
+            f"date: {_empty_shown(before)} -> {edit.get('now')} "
+            + (f"(stored as {stored})" if stored is not None else "(stored form not read)"),
+            "      ",
+        )
+    if field_name == "place":
+        before = state.before if state is not None else NOT_READ
+        # ⭐ The new place as the TREE shows it; its Gramps ID alone only when
+        # there is no resolution to read it from.
+        after = state.after if state is not None and state.after else str(edit.get("now"))
+        return _wrap(f"place: {_empty_shown(before)} -> {after}", "      ")
     if field_name in SCALAR_EDIT_FIELDS:
         before = state.before if state is not None else NOT_READ
         return _wrap(
@@ -2231,15 +2425,36 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     if graph.edits:
         out.append(EDITING_HEADING)
         out.append("")
-        order = list(dict.fromkeys(str(edit.get("gramps_id")) for edit in graph.edits))
-        for gramps_id in order:
-            mine = [edit for edit in graph.edits if str(edit.get("gramps_id")) == gramps_id]
+
+        # ⛔ **Grouped by (kind, Gramps ID), never by the ID alone** (C2 PR 2,
+        # /code-review r1). Gramps IDs are unique only WITHIN a kind, so a
+        # person and an event can share one; grouped by the ID they rendered
+        # under one heading, the person's, and the owner approved what read as
+        # a person edit while the writer changed the event.
+        def record_of(edit: dict[str, Any]) -> tuple[str, str]:
+            return EDIT_FIELDS.get(str(edit.get("field")), ""), str(edit.get("gramps_id"))
+
+        order = list(dict.fromkeys(record_of(edit) for edit in graph.edits))
+        shared_ids = {
+            gramps_id
+            for _kind, gramps_id in order
+            if sum(1 for _other, other_id in order if other_id == gramps_id) > 1
+        }
+        for kind, gramps_id in order:
+            mine = [edit for edit in graph.edits if record_of(edit) == (kind, gramps_id)]
             heading = resolved.get(str(mine[0].get("id")))
+            # ⭐ The kind is named only where two records share this ID: the
+            # tree's display already tells kinds apart everywhere else, and
+            # every heading without a collision is exactly what it was.
+            label = f"{kind}{' ' * max(1, 8 - len(kind))}" if gramps_id in shared_ids else ""
             out.append(
-                f"  {heading.gramps_id}  {heading.display}"
+                f"  {label}{heading.gramps_id}  {heading.display}"
                 if heading is not None and heading.found
-                else f"  {gramps_id}"
+                else f"  {label}{gramps_id}"
             )
+            # ⭐ An edited EVENT is shared: who is on it comes first (plan C2, E9).
+            if EDIT_FIELDS.get(str(mine[0].get("field"))) == "event":
+                out.extend(_participant_lines(edit_states.get(str(mine[0].get("id")))))
             for edit in mine:
                 out.extend(_edit_lines(edit, edit_states.get(str(edit.get("id"))), attached_to))
             out.append("")
@@ -2724,7 +2939,15 @@ def caller_preview(graph: Graph) -> str:
     if graph.edits:
         out.append("EDITING EXISTING RECORDS")
         for edit in graph.edits:
-            out.append(f"  person  {edit.get('gramps_id')}  {_caller_edit_line(edit)}")
+            kind = EDIT_FIELDS.get(str(edit.get("field")), "record")
+            line = _caller_edit_line(edit)
+            if edit.get("field") == PREPEND:
+                # ⭐ The new text, one line per line: the agent sent it, so it is
+                # not a looked-up value.
+                out.append(f"  {kind}    {edit.get('gramps_id')}  {line}")
+                out.extend("      " + part for part in str(edit.get("now") or "").split("\n"))
+                continue
+            out.append(f"  {kind}{' ' * max(1, 8 - len(kind))}{edit.get('gramps_id')}  {line}")
         out.append(
             "  (the dialog will show each record and its current values, read from the tree)"
         )
@@ -2809,6 +3032,17 @@ def caller_preview(graph: Graph) -> str:
 def _caller_edit_line(edit: dict[str, Any]) -> str:
     """One edit as the CALLER's preview names it, from the graph alone."""
     field_name = str(edit.get("field"))
+    if field_name == PREPEND:
+        return "note text: adding at the top, the existing text kept below it:"
+    if field_name == "date":
+        # ⛔ **Provisional, and it says so** (plan C2, review r1 finding 3, E4b):
+        # only the plugin's ``_gramps_date`` knows the stored form, at approval.
+        return (
+            f"date: {_empty_shown(str(edit.get('was') or ''))} -> requested "
+            f'"{edit.get("now")}" (NOT the stored form: Gramps reads it at approval; '
+            "the dialog shows the stored form, and a date it cannot read is refused, "
+            "reported by document_status)"
+        )
     if field_name in SCALAR_EDIT_FIELDS:
         return (
             f"{EDIT_LABELS[field_name]}: {_empty_shown(str(edit.get('was') or ''))} -> "
