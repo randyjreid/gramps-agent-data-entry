@@ -97,6 +97,10 @@ class Place:
         raise AssertionError("the chain read a place type (#294)")
 
 
+class HandleError(Exception):
+    """Gramps' ``gramps.gen.errors.HandleError``, which this test cannot import."""
+
+
 class Tree:
     """Places only. ``walkable=False`` makes ``iter_places`` raise (H8)."""
 
@@ -111,8 +115,16 @@ class Tree:
             raise AssertionError("read_record walked the places")
         yield from self.places
 
-    def get_place_from_handle(self, handle: str) -> Place | None:
-        return next((p for p in self.places if p.handle == handle), None)
+    def get_place_from_handle(self, handle: str) -> Place:
+        """⚠️ RAISES for a missing handle, as Gramps 6.0.8's ``_get_from_handle`` does.
+
+        Returning ``None`` here is what let a dangling ref pass ``/code-review``'s
+        round 1 while real Gramps failed the read.
+        """
+        found = next((p for p in self.places if p.handle == handle), None)
+        if found is None:
+            raise HandleError(f"Handle {handle} not found")
+        return found
 
     def get_place_from_gramps_id(self, gramps_id: str) -> Place | None:
         return next((p for p in self.places if p.gramps_id == gramps_id), None)
@@ -370,6 +382,28 @@ def test_h4_a_dangling_ref_ends_the_chain(bind: Any) -> None:
     assert row(accessor.find_place(HAMLET), "P0000").detail == {}
 
 
+def test_h4_a_dangling_ref_partway_up_ends_the_chain_there(bind: Any) -> None:
+    """``/code-review`` round 1, finding 1: the fake raises as Gramps does."""
+    hamlet, vale = chain(HAMLET, VALE)
+    vale.refs = [PlaceRef("h-nowhere")]
+    bind(hamlet, vale)
+
+    assert accessor.read_record("P0000").detail == {
+        "hierarchy": f"{HAMLET}, {VALE}",
+        "enclosed_by": "P0001",
+    }
+    assert row(accessor.find_place(HAMLET), "P0000").detail == {"hierarchy": f"{HAMLET}, {VALE}"}
+
+
+def test_h4_a_dangling_ref_answers_200_over_http(tmp_path: Path) -> None:
+    tree = Tree(Place("h0", "P0000", HAMLET, [PlaceRef("h-nowhere")]))
+    with running_host(tmp_path, FakeDbState(db=tree)) as (host, loop):
+        record = ask(host, loop, route=record_route("P0000"))
+
+    assert record.status == 200, record.body
+    assert "hierarchy" not in record.body and "enclosed_by" not in record.body
+
+
 # ---------------------------------------------------------------------------
 # H5: the first ref, ignoring its date
 # ---------------------------------------------------------------------------
@@ -428,10 +462,47 @@ def test_h7_a_parents_name_finds_its_children_and_matched_counts_them(bind: Any)
 
     found = accessor.find_place(SHIRE)
 
-    assert ids(found) == ["P0000", "P0001", "P0002"]
+    # The shire matches by its own name, so it leads; its children follow,
+    # matched by their chain, in walk order (/code-review round 1, finding 2).
+    assert ids(found) == ["P0002", "P0000", "P0001"]
     assert found.matched == 3
     assert row(found, "P0001").detail == {"hierarchy": f"{VALE}, {SHIRE}"}
     assert row(found, "P0002").detail == {}
+
+
+VARIANTS = [f"Invented Moorby {suffix}" for suffix in ("Upper", "Lower", "Old", "New", "Green")]
+
+
+def _variants_behind_thirty_enclosed_places() -> list[Place]:
+    """Thirty places inside the first variant, WALKED FIRST, then the five variants."""
+    inside = [
+        Place(f"hc{n}", f"P1{n:03d}", f"Invented Croft {n}", [PlaceRef("hv0")]) for n in range(30)
+    ]
+    variants = [Place(f"hv{n}", f"P0{n:03d}", name) for n, name in enumerate(VARIANTS)]
+    return [*inside, *variants]
+
+
+def test_h7_own_name_matches_are_never_withheld_behind_chain_matches(bind: Any) -> None:
+    """``/code-review`` round 1, finding 2: the variants lead, the cap falls on the chain."""
+    bind(*_variants_behind_thirty_enclosed_places())
+
+    found = accessor.find_place("Invented Moorby")
+
+    assert ids(found)[:5] == ["P0000", "P0001", "P0002", "P0003", "P0004"]
+    assert (found.matched, found.shown, found.withheld) == (35, 25, 10)
+    assert found.capped is True
+
+
+def test_h7_the_own_name_rows_are_exactly_a_name_only_search(bind: Any) -> None:
+    """The first rows equal what a name-or-title filter returns, in the same order."""
+    places = _variants_behind_thirty_enclosed_places()
+    bind(*places)
+    by_name = [p.gramps_id for p in places if reads.matches_term("Moorby", p.name, p.name)]
+
+    found = accessor.find_place("Moorby")
+
+    assert ids(found)[: len(by_name)] == by_name
+    assert all("hierarchy" in m.detail for m in found.matches[len(by_name) :])
 
 
 # ---------------------------------------------------------------------------

@@ -327,6 +327,14 @@ def find_place(term: str) -> reads.Found:
     from ``_first_ref``, and every chain is assembled from that index. A private
     place is never in it, so a private enclosing place ends the chain exactly as
     on ``read_record``'s keyed path, and its name is neither shown nor matched.
+
+    ⛔ **Own-name matches come first** (``/code-review`` round 1). A row whose
+    name or title holds the term goes before a row that matched only on its
+    chain, each group in walk order, and ``reads.bound`` caps the joined list.
+    So the first ``min(RESULT_CAP, own-name matches)`` rows are exactly the rows
+    this read returned before the chain was matched: a village's spelling
+    variants are never withheld behind the churches and farms inside it.
+    ``matched`` still counts every public match of both kinds.
     """
     wanted = reads.require_term(term)
     if _DBSTATE is None:
@@ -341,19 +349,21 @@ def find_place(term: str) -> reads.Found:
             index[handle] = (_place_label(place), str(place.get_gramps_id()), _first_ref(place))
         name = place.get_name().get_value() or place.get_title() or ""
         walked.append((public, handle, str(place.get_gramps_id()), name, place.get_title()))
-    rows = []
+    named: list[tuple[bool, reads.Match]] = []
+    enclosed: list[tuple[bool, reads.Match]] = []
     for public, handle, gramps_id, name, title in walked:
         hierarchy = ""
         if public:
-            own, _gramps_id, start = index[handle]
-            hierarchy, _enclosed_by = _chain_text(own, handle, start, index.get)
-        if not reads.matches_term(wanted, name, title, hierarchy):
+            label, _gramps_id, start = index[handle]
+            hierarchy, _enclosed_by = _chain_text(label, handle, start, index.get)
+        by_name = reads.matches_term(wanted, name, title)
+        if not by_name and not reads.matches_term(wanted, hierarchy):
             continue
         detail: dict[str, str | int | bool | reads.Found] = (
             {"hierarchy": hierarchy} if hierarchy else {}
         )
-        rows.append((not public, reads.Match(gramps_id, name, detail)))
-    return reads.bound(rows)
+        (named if by_name else enclosed).append((not public, reads.Match(gramps_id, name, detail)))
+    return reads.bound(named + enclosed)
 
 
 @mainthread.on_main_thread
@@ -2678,10 +2688,21 @@ def _keyed_hierarchy(database: typing.Any, place: typing.Any) -> tuple[str, str]
 
     Each enclosing place is fetched through ``_public``, its handle from the
     gated ``_first_ref``, so a private one ends the chain silently.
+
+    ⚠️ **A missing place ends the chain too, and it does not return ``None``.**
+    Gramps 6.0.8's ``get_place_from_handle`` RAISES ``HandleError`` for a handle
+    no longer in the tree. Caught around the fetch alone, as ``_by_gramps_id``
+    treats a failed keyed read as absent; the reads after it stay outside the
+    ``try``, so nothing else is swallowed. ``find_place`` meets the same handle
+    as a miss in its index, so the two paths agree.
     """
 
     def step(handle: str) -> tuple[str, str, str | None] | None:
-        above = _public(database.get_place_from_handle(handle))
+        try:
+            held = database.get_place_from_handle(handle)
+        except Exception:  # Gramps raises HandleError for a handle no longer in the tree
+            return None
+        above = _public(held)
         if above is None:
             return None
         return _place_label(above), str(above.get_gramps_id()), _first_ref(above)
