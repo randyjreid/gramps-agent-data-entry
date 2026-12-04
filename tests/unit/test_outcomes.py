@@ -439,3 +439,37 @@ def test_W3_withdrawn_is_outranked_by_everything_that_vouches_for_a_dispatch(
     else:
         assert as_withdrawn == as_pending
     assert outcomes.WITHDRAWN not in outcomes.ENDED_STATES
+
+
+# ---------------------------------------------------------------------------
+# Plan G4: ``deleted_existing`` is read from a journal and merged into ``deleted``
+# ---------------------------------------------------------------------------
+
+
+def test_g4_deleted_is_merged_from_journals_and_omitted_when_empty() -> None:
+    journals = [
+        (
+            f"a-1-{ID}-document.json",
+            dict(
+                commits=2,
+                edited_existing={"people": ["I9001"]},
+                deleted_existing={"events": ["E9001"]},
+            ),
+        ),
+        (f"b-2-{ID}-document.json", dict(commits=1, deleted_existing={"events": ["E9002"]})),
+    ]
+    answer = outcomes.decide(ID, journals=journals, ended=None, live=None, store="claimed")
+    assert answer["state"] == "written"
+    assert answer["deleted"] == {"events": ["E9001", "E9002"]}
+    plain = outcomes.decide(
+        ID,
+        journals=[(f"a-1-{ID}-document.json", dict(commits=1))],
+        ended=None,
+        live=None,
+        store="claimed",
+    )
+    assert "deleted" not in plain
+
+
+def test_g4_deleted_existing_is_a_journal_field() -> None:
+    assert "deleted_existing" in outcomes.JOURNAL_FIELDS
