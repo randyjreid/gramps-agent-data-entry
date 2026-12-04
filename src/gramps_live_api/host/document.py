@@ -436,7 +436,7 @@ class EditState:
     record and ``host.log`` through ``Resolution.refusal``, and those hold no
     tree data beyond Gramps IDs (C2 PR 1, /code-review r1)."""
 
-    current: str = ""
+    current: str | None = None
     """For a stale ``given`` or ``surname``: the value the tree holds now.
 
     ⚠️ **For the AGENT only**, through ``Resolution.unappliable_for_agent`` and
@@ -577,7 +577,8 @@ class Resolution:
         return tuple(
             (
                 edit.local_id,
-                edit.problem + (f" -- the tree holds {edit.current!r}" if edit.current else ""),
+                edit.problem
+                + (f" -- the tree holds {edit.current!r}" if edit.current is not None else ""),
             )
             for edit in self.edits
             if edit.problem

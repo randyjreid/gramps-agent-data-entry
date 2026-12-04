@@ -509,3 +509,28 @@ def test_r1_removal_does_not_match_by_the_second_spelling() -> None:
         Tree(who(name)), remove_edit(given="Tamsin", surname="van Dorn", type="Also Known As")
     ).edits
     assert state.problem is not None and "no alternate name" in state.problem
+
+
+# ---------------------------------------------------------------------------
+# Issue #303: an EMPTY current value is still named to the agent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("primary", "edit"),
+    [
+        (FakeName("", ("Fernwick",)), given_edit(was="Quill", now="Quillon")),
+        (FakeName("Quill", ()), surname_edit(was="Fernwick", now="Fernwicke")),
+    ],
+    ids=["given", "surname"],
+)
+def test_303_an_empty_tree_value_is_named_to_the_agent_and_stored_without_it(
+    primary: FakeName, edit: dict[str, Any]
+) -> None:
+    resolution = resolve(Tree(who(primary=primary)), edit)
+    ((_local, told),) = resolution.unappliable_for_agent
+    assert "the tree holds ''" in told
+    ((_local, stored),) = resolution.unappliable
+    refusal = resolution.refusal() or ""
+    assert "the tree holds" not in stored and "the tree holds" not in refusal
+    assert edit["field"] in refusal
