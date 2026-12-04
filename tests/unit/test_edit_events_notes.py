@@ -1022,3 +1022,167 @@ def test_ruling_a_private_current_place_reveals_nothing_in_the_record_or_log(
         _reveals_nothing(line)
     for _title, body in dialog.told:
         _reveals_nothing(body)
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1: edits are grouped by (kind, Gramps ID), never by the ID alone.
+# Gramps IDs are unique only WITHIN a kind, so a person, an event and a note can
+# share one.
+# ---------------------------------------------------------------------------
+
+SHARED = "X0001"
+
+DISPLAYS = dict(
+    person="Fernwick, Quill", event="Census 1880 at Invented Hollow", note="An invented note."
+)
+
+
+def _given_on_shared() -> dict[str, Any]:
+    return dict(id="x1", gramps_id=SHARED, field="given", was="Quill", now="Quillon")
+
+
+def _render_shared(*edits: dict[str, Any], states: tuple[document.EditState, ...]) -> str:
+    parsed = document.parse(dict(edits=list(edits)), bound=True)
+    nodes = tuple(
+        document.Resolved(
+            e["id"],
+            e["gramps_id"],
+            document.EDIT_FIELDS[e["field"]],
+            True,
+            DISPLAYS[document.EDIT_FIELDS[e["field"]]],
+            purpose="edit",
+        )
+        for e in edits
+    )
+    return document.preview(parsed, document.Resolution(nodes=nodes, edits=states))
+
+
+def _block(text: str, heading: str) -> list[str]:
+    """The lines under one EDITING EXISTING heading, up to the blank line ending it."""
+    lines = text.splitlines()
+    start = lines.index(heading) + 1
+    end = lines.index("", start)
+    return [line.strip() for line in lines[start:end]]
+
+
+def test_r1_a_person_and_an_event_sharing_an_id_get_a_heading_each() -> None:
+    """The finding: ``given`` on person X and ``date`` on event X, one graph."""
+    given = _given_on_shared()
+    date = date_edit(gramps_id=SHARED)
+    description = description_edit(gramps_id=SHARED)
+    shared = dict(participants=("I7002  Fernwick, Wren (Witness)",))
+    text = _render_shared(
+        date,
+        given,
+        description,
+        states=(
+            state(date, before="1880-00-00", stored="1880-03-12", **shared),
+            state(given, before="Quill"),
+            state(description, before="", **shared),
+        ),
+    )
+    person_heading = f"  person  {SHARED}  {DISPLAYS['person']}"
+    event_heading = f"  event   {SHARED}  {DISPLAYS['event']}"
+    assert text.count(f"{SHARED}  ") == 2, text
+    person, events = _block(text, person_heading), _block(text, event_heading)
+    assert person == ["given name: Quill -> Quillon"]
+    assert events[0] == "on this event: I7002  Fernwick, Wren (Witness)"
+    assert "date: 1880-00-00 -> 12 Mar 1880 (stored as 1880-03-12)" in events
+    assert "description: (empty) -> occupation: weaver" in events
+    assert not [line for line in events if line.startswith("given name")]
+
+
+def test_r1_a_person_and_a_note_sharing_an_id_get_a_heading_each() -> None:
+    given = _given_on_shared()
+    prepend = prepend_edit(gramps_id=SHARED)
+    text = _render_shared(
+        given, prepend, states=(state(given, before="Quill"), state(prepend, before=NOTE_TEXT))
+    )
+    person = _block(text, f"  person  {SHARED}  {DISPLAYS['person']}")
+    note_lines = _block(text, f"  note    {SHARED}  {DISPLAYS['note']}")
+    assert person == ["given name: Quill -> Quillon"]
+    assert "adding at the top:" in note_lines and NOTE_TEXT in note_lines
+    assert not [line for line in person if "adding at the top" in line]
+
+
+def test_r1_without_a_shared_id_no_heading_names_its_kind() -> None:
+    """Every heading without a collision is exactly what it was."""
+    given = dict(id="x1", gramps_id="I7001", field="given", was="Quill", now="Quillon")
+    date = date_edit()
+    text = render(given, date, states=(state(given, before="Quill"), state(date, before="1880")))
+    lines = text.splitlines()
+    assert "  E7001  Census 1880 at Invented Hollow" in lines
+    assert not [line for line in lines if line.startswith(("  person  ", "  event   "))]
+
+
+def _shared_tree(log: Log) -> RecordTree:
+    return RecordTree(
+        FakePerson(
+            "H_P1", SHARED, FakeName("Quill", ("Fernwick",), log=log, label="primary"), log=log
+        ),
+        FakeEvent("H_E1", SHARED, date="1880-00-00", description="", log=log),
+        FakeNote("H_N1", SHARED, NOTE_TEXT, log=log),
+        log=log,
+    )
+
+
+def test_r1_resolution_reads_each_edit_from_its_own_records_kind() -> None:
+    states = resolve(
+        _shared_tree(Log()),
+        _given_on_shared(),
+        date_edit(gramps_id=SHARED),
+        prepend_edit(gramps_id=SHARED),
+    ).edit_states()
+    assert states["x1"].problem is None and states["x1"].before == "Quill"
+    assert states["x5"].problem is None and states["x5"].before == "1880-00-00"
+    assert states["x8"].problem is None and states["x8"].before == NOTE_TEXT
+
+
+def test_r1_the_writer_changes_each_record_of_a_shared_id_once_and_undo_restores_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = Log()
+    tree = _shared_tree(log)
+    person = tree.get_person_from_gramps_id(SHARED)
+    one = tree.get_event_from_gramps_id(SHARED)
+    page = tree.get_note_from_gramps_id(SHARED)
+    before = (state_of(person), state_of(one), state_of(page))
+    edits = [_given_on_shared(), description_edit(gramps_id=SHARED), prepend_edit(gramps_id=SHARED)]
+    result = write(monkeypatch, log, tree, dict(edits=edits))
+    assert log.calls == [
+        ("primary", "set_first_name", "Quillon"),
+        ("tree", "commit_person", SHARED),
+        ("event", "set_description", "occupation: weaver"),
+        ("tree", "commit_event", SHARED),
+        ("note", "set_styledtext", "SUPERSEDED: see N7002." + "\n\n" + NOTE_TEXT),
+        ("tree", "commit_note", SHARED),
+    ]
+    assert result["edited"] == dict(people=[SHARED], events=[SHARED], notes=[SHARED])
+    journal = json.loads(json.dumps(result))
+    assert [entry["field"] for entry in journal["edits"]] == ["given", "description", "prepend"]
+    # Undo by the journal, in reverse apply order; the field says which record.
+    for entry in reversed(journal["edits"]):
+        if entry["field"] == "given":
+            person.primary_name.first_name = entry["restore"]["before"]
+        elif entry["field"] == "description":
+            one.description = entry["restore"]["before"]
+        else:
+            page.styled = state_to_styled(entry["restore"]["styledtext"])
+    assert (state_of(person), state_of(one), state_of(page)) == before
+
+
+def test_r1_the_callers_preview_names_each_record_of_a_shared_id() -> None:
+    text = document.caller_preview(
+        document.parse(
+            dict(
+                edits=[
+                    _given_on_shared(),
+                    description_edit(gramps_id=SHARED),
+                    prepend_edit(gramps_id=SHARED),
+                ]
+            )
+        )
+    )
+    assert f"  person  {SHARED}  given name: Quill -> Quillon" in text
+    assert f"  event   {SHARED}  description: (empty) -> occupation: weaver" in text
+    assert f"  note    {SHARED}  note text: adding at the top" in text

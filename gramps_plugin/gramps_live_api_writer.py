@@ -769,7 +769,13 @@ def _apply_record_edits(database, trans, edits, styled_text_class):
         )
     )
     for gramps_id, is_note in targets:
-        mine = [e for e in edits if str(e.get("gramps_id")) == gramps_id]
+        # ⛔ **Keyed by (Gramps ID, kind), never by the ID alone** (C2 PR 2,
+        # /code-review r1): a person, an event and a note can share a Gramps ID,
+        # so a target takes only the edits of its own kind.
+        fields = (PREPEND,) if is_note else EVENT_EDIT_FIELDS
+        mine = [
+            e for e in edits if str(e.get("gramps_id")) == gramps_id and e.get("field") in fields
+        ]
         if is_note:
             for edit in (e for e in mine if e.get("field") == PREPEND):
                 checked = _record_edit_before(database, edit)

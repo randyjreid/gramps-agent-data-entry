@@ -310,7 +310,10 @@ There is no undo tool. Reverse it by hand in Gramps, in this order.
 
 **1. Work through `edits` from the LAST entry to the FIRST.** The order matters: positions in a
 person's list of alternate names were recorded as they stood at each step. For each entry, open the
-record named by `gramps_id` (a person, an event or a note) and, depending on `field`:
+record named by `gramps_id` and do what the table says for its `field`. **The `field` also says which
+kind of record to open**, because a person, an event and a note can share one Gramps ID: `given`,
+`surname`, `add_alternate_name` and `remove_alternate_name` are on a person; `date`, `place` and
+`description` on an event; `prepend` on a note.
 
 | `field` | What to do |
 | --- | --- |

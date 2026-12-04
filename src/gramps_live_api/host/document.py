@@ -2425,14 +2425,32 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     if graph.edits:
         out.append(EDITING_HEADING)
         out.append("")
-        order = list(dict.fromkeys(str(edit.get("gramps_id")) for edit in graph.edits))
-        for gramps_id in order:
-            mine = [edit for edit in graph.edits if str(edit.get("gramps_id")) == gramps_id]
+
+        # ⛔ **Grouped by (kind, Gramps ID), never by the ID alone** (C2 PR 2,
+        # /code-review r1). Gramps IDs are unique only WITHIN a kind, so a
+        # person and an event can share one; grouped by the ID they rendered
+        # under one heading, the person's, and the owner approved what read as
+        # a person edit while the writer changed the event.
+        def record_of(edit: dict[str, Any]) -> tuple[str, str]:
+            return EDIT_FIELDS.get(str(edit.get("field")), ""), str(edit.get("gramps_id"))
+
+        order = list(dict.fromkeys(record_of(edit) for edit in graph.edits))
+        shared_ids = {
+            gramps_id
+            for _kind, gramps_id in order
+            if sum(1 for _other, other_id in order if other_id == gramps_id) > 1
+        }
+        for kind, gramps_id in order:
+            mine = [edit for edit in graph.edits if record_of(edit) == (kind, gramps_id)]
             heading = resolved.get(str(mine[0].get("id")))
+            # ⭐ The kind is named only where two records share this ID: the
+            # tree's display already tells kinds apart everywhere else, and
+            # every heading without a collision is exactly what it was.
+            label = f"{kind}{' ' * max(1, 8 - len(kind))}" if gramps_id in shared_ids else ""
             out.append(
-                f"  {heading.gramps_id}  {heading.display}"
+                f"  {label}{heading.gramps_id}  {heading.display}"
                 if heading is not None and heading.found
-                else f"  {gramps_id}"
+                else f"  {label}{gramps_id}"
             )
             # ⭐ An edited EVENT is shared: who is on it comes first (plan C2, E9).
             if EDIT_FIELDS.get(str(mine[0].get("field"))) == "event":
