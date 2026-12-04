@@ -615,14 +615,31 @@ def _description_of(event):
 def _place_id_of(database, event):
     """The Gramps ID of an event's place, ``""`` for none. The accessor's comparator's twin.
 
-    ⚠️ Not gated: the writer does not re-resolve privacy (plan C2, review r1
-    finding 2); the accessor refuses a private current place before the dialog.
+    ⚠️ Not gated here: ``_record_edit_before`` refuses a private current place
+    first, generically (owner's ruling, 4 Dec 2026).
     """
     handle = event.get_place_handle()
     if not handle:
         return "", ""
     place = database.get_place_from_handle(handle)
     return handle, (str(place.get_gramps_id()) if place is not None else "")
+
+
+def _place_not_editable(gramps_id):
+    """The accessor's ``document.place_not_editable`` twin, bound by test.
+
+    ⛔ No place ID and no mention of privacy: it must not reveal that a private
+    place is linked to the event (owner's ruling, 4 Dec 2026).
+    """
+    return f"place on {gramps_id}: this event's place cannot be edited"
+
+
+def _current_place_is_private(database, event):
+    handle = event.get_place_handle()
+    if not handle:
+        return False
+    place = database.get_place_from_handle(handle)
+    return place is not None and bool(place.get_privacy())
 
 
 def _note_digest(note):
@@ -703,6 +720,11 @@ def _record_edit_before(database, edit):
         entry["restore"] = {"date": _state_of(event.get_date_object())}
         return entry
     if field == "place":
+        # ⛔ Never applied over a private current place, and refused GENERICALLY
+        # (owner's ruling, 4 Dec 2026), before the ``was`` check, so the answer
+        # does not differ by what that place is.
+        if _current_place_is_private(database, event):
+            raise StaleEdit(_place_not_editable(gramps_id) + ". Nothing was written.")
         handle, current = _place_id_of(database, event)
         if current != edit.get("was"):
             raise stale

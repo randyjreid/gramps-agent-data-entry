@@ -331,10 +331,52 @@ def test_e10_a_private_note_target_is_refused_by_name() -> None:
     assert "N7001 (note)" in refusal and "private" in refusal
 
 
-def test_e10_a_private_current_place_is_refused_by_name() -> None:
-    tree = RecordTree(event(), FakePlace("H_PL1", "P7001", "Hidden", private=True), places()[1])
-    ((_, problem),) = resolve(tree, place_edit(was="")).unappliable
-    assert "current place is marked private" in problem and "Hidden" not in problem
+def _hidden_current_place(log: Log | None = None) -> RecordTree:
+    log = log or Log()
+    return RecordTree(
+        event(log), FakePlace("H_PL1", "P7001", "Hidden", private=True), places()[1], log=log
+    )
+
+
+def _reveals_nothing(text: str) -> None:
+    """⛔ Owner's ruling, 4 Dec 2026: no privacy wording and no place ID or name."""
+    lowered = text.lower()
+    for word in ("private", "privacy", "withheld", "hidden", "linked", "p7001", "h_pl1"):
+        assert word not in lowered, f"{word!r} in {text!r}"
+
+
+@pytest.mark.parametrize("was", ["", "P7001"], ids=["was as read_record shows", "was guessed"])
+def test_ruling_a_private_current_place_is_refused_generically(was: str) -> None:
+    """Never applied; the refusal says neither that the place is private nor which it is."""
+    resolution = resolve(_hidden_current_place(), place_edit(was=was))
+    ((local, problem),) = resolution.unappliable
+    ((_, for_agent),) = resolution.unappliable_for_agent
+    assert local == "x6" and problem == document.place_not_editable("E7001")
+    for text in (problem, for_agent, resolution.refusal() or ""):
+        _reveals_nothing(text)
+
+
+@pytest.mark.parametrize("was", ["", "P7001"], ids=["was as read_record shows", "was guessed"])
+def test_ruling_the_writers_twin_matches_and_refuses_before_dbtxn(
+    monkeypatch: pytest.MonkeyPatch, was: str
+) -> None:
+    """Never applied over a private current place, even with a ``was`` that names it."""
+    assert WRITER._place_not_editable("E7001") == document.place_not_editable("E7001")
+    log = Log()
+    with pytest.raises(WRITER.StaleEdit) as caught:
+        write(monkeypatch, log, _hidden_current_place(log), dict(edits=[place_edit(was=was)]))
+    assert log.calls == []
+    assert document.place_not_editable("E7001") in str(caught.value)
+    _reveals_nothing(str(caught.value))
+
+
+def test_ruling_the_generic_refusal_on_the_resolve_wire(tmp_path: Path) -> None:
+    with running_host(tmp_path, FakeDbState(db=_hidden_current_place())) as (host, loop):
+        status, answer = _post_resolve(host, loop, dict(edits=[place_edit(was="")]))
+    assert status == 200, answer
+    ((row),) = answer["unappliable"]
+    assert row["id"] == "x6"
+    _reveals_nothing(json.dumps(answer))
 
 
 def test_e10_a_private_new_place_is_refused_by_name() -> None:
@@ -955,3 +997,28 @@ def test_a_re_resolve_refusal_keeps_tree_values_out_of_the_record_and_log(
     for value in ("carter", "smith", NOTE_TEXT, digest(NOTE_TEXT)):
         assert value not in read["detail"]
         assert not [line for line in host.lines if value in line], host.lines
+
+
+def test_ruling_a_private_current_place_reveals_nothing_in_the_record_or_log(
+    plugin: ModuleType, monkeypatch: pytest.MonkeyPatch, tree_dir: Path
+) -> None:
+    """Owner's ruling, 4 Dec 2026: the stored record and host.log are generic too."""
+    log = Log()
+    database = _hidden_current_place(log)
+    dialog = _Dialog()
+    _, backups = _setup(plugin, monkeypatch, tree_dir, database, dialog, log)
+    host = _Host()
+    monkeypatch.setitem(plugin._RUNNING, "host", host)
+
+    plugin._present(DbState(database), None, dict(edits=[place_edit(was="")]), proposal_id=ID)
+
+    read = _status(tree_dir)
+    assert read["state"] == "refused" and read["reason"] == outcomes.TARGET_REFUSED
+    assert document.place_not_editable("E7001") in read["detail"]
+    assert dialog.confirmed == [] and backups == [] and log.calls == []
+    _reveals_nothing(read["detail"])
+    assert host.lines
+    for line in host.lines:
+        _reveals_nothing(line)
+    for _title, body in dialog.told:
+        _reveals_nothing(body)

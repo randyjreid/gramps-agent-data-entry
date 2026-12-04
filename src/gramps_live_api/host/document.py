@@ -325,6 +325,19 @@ PREPEND = "prepend"
 PREPEND_JOIN = "\n\n"
 """What the writer puts between the new text and the existing text (E12)."""
 
+
+def place_not_editable(gramps_id: str) -> str:
+    """⛔ The refusal for a place edit on an event whose CURRENT place is private.
+
+    **Generic by ruling** (owner, 4 Dec 2026): no place ID, and no word that the
+    place is private or that one is linked, the principle of the earlier ruling
+    for private names. The writer's ``_place_not_editable`` is its twin, bound by
+    test. A private DESTINATION is still refused by name (BR-1): the agent
+    named it.
+    """
+    return f"place on {gramps_id}: this event's place cannot be edited"
+
+
 ADD_NAME = "add_alternate_name"
 REMOVE_NAME = "remove_alternate_name"
 

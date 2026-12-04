@@ -1051,13 +1051,12 @@ def _event_edit_state(
             held = database.get_place_from_handle(handle)
             current_place = _public(held)
             if held is not None and current_place is None:
-                # ⛔ By name (plan E10): an edit cannot replace a private link.
-                return state(
-                    problem=(
-                        f"place on {gramps_id}: the event's current place is marked private, "
-                        "and a private record cannot be written to"
-                    )
-                )
+                # ⛔ **Never applied, and refused GENERICALLY** (owner's ruling, 4
+                # Dec 2026, on the C2 PR 2 build): naming the place, or saying it
+                # is private, would tell the agent a private place is linked to
+                # this event -- the leak ruling 2 closed for private names.
+                # ``read_record`` shows this event's ``place_id`` as "".
+                return state(problem=document.place_not_editable(gramps_id))
         current = str(current_place.get_gramps_id()) if current_place is not None else ""
         if current != edit["was"]:
             return state(before=current, current=current, problem=stale)
