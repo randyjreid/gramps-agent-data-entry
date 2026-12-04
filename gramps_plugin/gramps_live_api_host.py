@@ -250,6 +250,18 @@ def _present(dbstate, uistate, graph, proposal_id=None):
         # would sit on the one surface where the preview and the write must agree.
         resolution = _with_date_verdicts(resolution, parsed, writer, note)
 
+        # ⛔ **A DATE EDIT's verdict fails CLOSED** (plan C2, step 2), unlike the
+        # created events' above: an edit cannot fold an unreadable date into the
+        # description without editing a field nobody named. Only for a graph
+        # with edits, so every other graph takes the path it always took.
+        if parsed.edits:
+            resolution, refused, reason = _with_edit_dates(resolution, parsed, writer)
+            if refused is not None:
+                note("ERROR", "document: refusing: " + refused)
+                record("refused", reason, detail=refused)
+                writer.tell(uistate, "Nothing was written", refused)
+                return
+
         note("INFO", "document: showing " + document.summary(parsed))
 
         # ⛔ The blessing is checked BEFORE the backup. A tree that may not be
@@ -396,6 +408,57 @@ def _with_date_verdicts(resolution, parsed, writer, note):
     if not unreadable:
         return resolution
     return dataclasses.replace(resolution, unparseable_dates=tuple(unreadable))
+
+
+def _with_edit_dates(resolution, parsed, writer):
+    """``(resolution with each date edit's stored form, refusal or None, reason)``.
+
+    ⭐ **The writer decides**: ``writer.edit_date`` is ``_gramps_date`` read
+    strictly (a text-only verdict is unreadable, measured in the PR 2 probe).
+    ⛔ **Fails closed**: no verdict, or any failure obtaining one, refuses
+    (``date-unreadable``); a stored form equal to the date the event already
+    holds refuses as "would not change" (``date-unchanged``). Neither message
+    carries a value: they reach the ended record and host.log.
+    """
+    from gramps_live_api.host import outcomes
+
+    states = resolution.edit_states()
+    stored = {}
+    for edit in parsed.edits:
+        if edit.get("field") != "date":
+            continue
+        local = str(edit.get("id"))
+        where = f"date on {edit.get('gramps_id')} (edit {local!r})"
+        try:
+            verdict = writer.edit_date(edit.get("now"))
+            shown = None if verdict is None else str(verdict)
+        except Exception:
+            shown = None
+        if shown is None:
+            return (
+                resolution,
+                f"{where}: Gramps cannot read the new date as a date, and an edit "
+                "refuses it rather than storing it as text. Nothing was written.",
+                outcomes.DATE_UNREADABLE,
+            )
+        state = states.get(local)
+        if state is not None and shown == state.before:
+            return (
+                resolution,
+                f"{where}: Gramps stores the new date in the form the event already "
+                "holds, so the edit would not change it. Nothing was written.",
+                outcomes.DATE_UNCHANGED,
+            )
+        stored[local] = shown
+    if not stored:
+        return resolution, None, None
+    edits = tuple(
+        dataclasses.replace(state, stored=stored[state.local_id])
+        if state.local_id in stored
+        else state
+        for state in resolution.edits
+    )
+    return dataclasses.replace(resolution, edits=edits), None, None
 
 
 def _take_backup(tree_dir, note):

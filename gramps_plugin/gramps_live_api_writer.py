@@ -404,13 +404,17 @@ def _place_types_or_refuse(graph, place_type_class):
 
 
 # ---------------------------------------------------------------------------
-# Edits to records already in the tree (plan C2, PR 1: person names)
+# Edits to records already in the tree (plan C2: person names in PR 1, events and notes in PR 2)
 # ---------------------------------------------------------------------------
 
 ADD_NAME = "add_alternate_name"
 REMOVE_NAME = "remove_alternate_name"
-SCALAR_EDIT_FIELDS = ("given", "surname")
-EDIT_FIELDS = ("given", "surname", ADD_NAME, REMOVE_NAME)
+PREPEND = "prepend"
+PREPEND_JOIN = "\n\n"
+NAME_SCALAR_FIELDS = ("given", "surname")
+EVENT_EDIT_FIELDS = ("date", "place", "description")
+SCALAR_EDIT_FIELDS = NAME_SCALAR_FIELDS + EVENT_EDIT_FIELDS + (PREPEND,)
+EDIT_FIELDS = ("given", "surname", ADD_NAME, REMOVE_NAME) + EVENT_EDIT_FIELDS + (PREPEND,)
 """The fields this writer applies. A copy of the package's ``EDIT_FIELDS`` keys,
 bound by ``tests/unit/test_edit_writer.py``; an edit naming anything else is
 refused before the transaction."""
@@ -541,6 +545,12 @@ def edit_befores(dbstate, graph):
     ``write`` before the transaction opens. ⚠️ **Deliberately narrow** (plan C2,
     review r1 finding 2): it re-checks the values the proposal expected, and
     binds each removal to its digest; it does not re-resolve privacy.
+
+    ⚠️ **One exception, by a later ruling: a place edit's DESTINATION.** BR-1
+    (the owner's gate on plan round 5) requires the new place's Gramps ID to be
+    resolved to a handle, and refused if it cannot be or is private, before the
+    transaction. That resolution lives in ``_record_edit_before``. A date edit's
+    verdict (fail closed, and "would not change") is re-checked there too.
     """
     database = dbstate.db
     out = []
@@ -550,13 +560,16 @@ def edit_befores(dbstate, graph):
             raise StaleEdit(
                 f"edit {local!r} names the field {field!r}, which this writer does not apply"
             )
+        if field in EVENT_EDIT_FIELDS or field == PREPEND:
+            out.append(_record_edit_before(database, edit))
+            continue
         person = database.get_person_from_gramps_id(gramps_id)
         if person is None:
             raise StaleEdit(
                 f"edit {local!r}: {gramps_id} is not in this tree. Nothing was written."
             )
         entry = {"id": local, "gramps_id": gramps_id, "field": field}
-        if field in SCALAR_EDIT_FIELDS:
+        if field in NAME_SCALAR_FIELDS:
             primary = person.get_primary_name()
             current = _given_of(primary) if field == "given" else _surname_of(primary)
             if current is None:
@@ -580,6 +593,213 @@ def edit_befores(dbstate, graph):
             entry["before"] = ""
         out.append(entry)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Events and notes (plan C2, PR 2). The comparators are the accessor's twins,
+# bound by ``tests/unit/test_edit_events_notes.py``.
+# ---------------------------------------------------------------------------
+
+
+def _date_of(event):
+    """An event's date as ``read_record`` shows it, ``""`` for none. The accessor's twin."""
+    date = event.get_date_object()
+    return str(date) if date is not None and not date.is_empty() else ""
+
+
+def _description_of(event):
+    """An event's description as ``read_record`` shows it. The accessor's twin."""
+    return str(event.get_description() or "")
+
+
+def _place_id_of(database, event):
+    """The Gramps ID of an event's place, ``""`` for none. The accessor's comparator's twin.
+
+    ⚠️ Not gated: the writer does not re-resolve privacy (plan C2, review r1
+    finding 2); the accessor refuses a private current place before the dialog.
+    """
+    handle = event.get_place_handle()
+    if not handle:
+        return "", ""
+    place = database.get_place_from_handle(handle)
+    return handle, (str(place.get_gramps_id()) if place is not None else "")
+
+
+def _note_digest(note):
+    """SHA-256 hex of a note's whole text. The accessor's ``_note_digest`` twin."""
+    import hashlib
+
+    return hashlib.sha256(str(note.get() or "").encode("utf-8")).hexdigest()
+
+
+def edit_date(text):
+    """⛔ The date an EDIT writes, or ``None``: the writer's verdict, failing CLOSED.
+
+    ⭐ **``_gramps_date`` decides** (plan C2, step 2). ⚠️ Measured on Gramps
+    6.0.8 (PR 2 probe): its parser does not return nothing for text it cannot
+    read, it returns a TEXT-ONLY ``Date`` holding that text, and
+    ``_gramps_date`` passes it on because it is not empty. A created event
+    tolerates that; an edit may not, because it would replace a real date with
+    text that only looks like one. So a text-only verdict is unreadable here.
+    """
+    parsed = _gramps_date(text)
+    if parsed is None:
+        return None
+    try:
+        if parsed.get_modifier() == parsed.MOD_TEXTONLY:
+            return None
+    except Exception:
+        return None
+    return parsed
+
+
+def _record_edit_before(database, edit):
+    """One event or note edit's before-value, re-checked. ⛔ Raises ``StaleEdit``.
+
+    Also refuses, still before any transaction: a new date the writer cannot
+    read, or one whose stored form is the date already there (plan C2, step 2);
+    and a new place that does not resolve to a handle or is private (BR-1).
+    ⛔ No value in any message: they reach the ended record and host.log.
+    """
+    local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
+    entry = {"id": local, "gramps_id": gramps_id, "field": field}
+    where = f"edit {local!r} ({field} on {gramps_id})"
+    stale = StaleEdit(
+        f"{where}: the tree no longer holds the value this edit expects. Nothing was written."
+    )
+    if field == PREPEND:
+        note = database.get_note_from_gramps_id(gramps_id)
+        if note is None:
+            raise StaleEdit(
+                f"edit {local!r}: {gramps_id} is not in this tree. Nothing was written."
+            )
+        if _note_digest(note) != edit.get("was"):
+            raise stale
+        entry["before"] = _note_digest(note)
+        entry["restore"] = {
+            "styledtext": _state_of(note.get_styledtext()),
+            "type": _state_of(note.get_type()),
+        }
+        return entry
+    event = database.get_event_from_gramps_id(gramps_id)
+    if event is None:
+        raise StaleEdit(f"edit {local!r}: {gramps_id} is not in this tree. Nothing was written.")
+    if field == "date":
+        current = _date_of(event)
+        if current != edit.get("was"):
+            raise stale
+        parsed = edit_date(edit.get("now"))
+        if parsed is None:
+            raise StaleEdit(
+                f"{where}: Gramps cannot read the new date as a date, so it is refused "
+                "rather than stored as text. Nothing was written."
+            )
+        if str(parsed) == current:
+            raise StaleEdit(
+                f"{where}: Gramps stores the new date in the form the event already "
+                "holds, so it would not change. Nothing was written."
+            )
+        entry["before"] = current
+        entry["restore"] = {"date": _state_of(event.get_date_object())}
+        return entry
+    if field == "place":
+        handle, current = _place_id_of(database, event)
+        if current != edit.get("was"):
+            raise stale
+        destination = database.get_place_from_gramps_id(str(edit.get("now")))
+        # ⛔ BR-1: a Gramps ID is never written as a handle. It resolves to a
+        # handle here, or the edit is refused before the transaction.
+        if destination is None:
+            raise StaleEdit(f"{where}: the new place is not in this tree. Nothing was written.")
+        if destination.get_privacy():
+            raise StaleEdit(
+                f"{where}: the new place is marked private, and a private record cannot "
+                "be written to. Nothing was written."
+            )
+        entry["before"] = current
+        entry["restore"] = {"handle": handle or "", "gramps_id": current}
+        return entry
+    current = _description_of(event)
+    if current != edit.get("was"):
+        raise stale
+    entry["before"] = current
+    entry["restore"] = {"before": current}
+    return entry
+
+
+def _apply_record_edits(database, trans, edits, styled_text_class):
+    """⭐ The event and note edits: each record fetched once, every edit applied, one commit.
+
+    ⛔ **Fixed apply order within one event**: date, place, description. Each
+    edit's ``restore`` is read BEFORE it is applied, so undo, in reverse apply
+    order, puts back exactly what was there (E5).
+
+    Returns ``(applied, edited events, edited notes)``.
+    """
+    applied = []
+    events = []
+    notes = []
+    targets = list(
+        dict.fromkeys(
+            (str(edit.get("gramps_id")), edit.get("field") == PREPEND)
+            for edit in edits
+            if edit.get("field") in EVENT_EDIT_FIELDS or edit.get("field") == PREPEND
+        )
+    )
+    for gramps_id, is_note in targets:
+        mine = [e for e in edits if str(e.get("gramps_id")) == gramps_id]
+        if is_note:
+            for edit in (e for e in mine if e.get("field") == PREPEND):
+                checked = _record_edit_before(database, edit)
+                note = database.get_note_from_gramps_id(gramps_id)
+                # ⚠️ ``StyledText.__add__`` shifts the RIGHT operand's tags IN
+                # PLACE (PR 2 probe), so the restore payload above was read first.
+                composed = styled_text_class(str(edit.get("now")) + PREPEND_JOIN) + (
+                    note.get_styledtext()
+                )
+                note.set_styledtext(composed)
+                database.commit_note(note, trans)
+                applied.append(
+                    {
+                        "id": edit.get("id"),
+                        "gramps_id": gramps_id,
+                        "field": PREPEND,
+                        "before": checked["before"],
+                        "after": _note_digest(note),
+                        "restore": checked["restore"],
+                    }
+                )
+            notes.append(gramps_id)
+            continue
+        event = database.get_event_from_gramps_id(gramps_id)
+        for field in EVENT_EDIT_FIELDS:
+            for edit in (e for e in mine if e.get("field") == field):
+                checked = _record_edit_before(database, edit)
+                now = str(edit.get("now"))
+                if field == "date":
+                    parsed = edit_date(now)
+                    event.set_date_object(parsed)
+                    after = str(parsed)
+                elif field == "place":
+                    destination = database.get_place_from_gramps_id(now)
+                    event.set_place_handle(destination.get_handle())
+                    after = now
+                else:
+                    event.set_description(now)
+                    after = now
+                applied.append(
+                    {
+                        "id": edit.get("id"),
+                        "gramps_id": gramps_id,
+                        "field": field,
+                        "before": checked["before"],
+                        "after": after,
+                        "restore": checked["restore"],
+                    }
+                )
+        database.commit_event(event, trans)
+        events.append(gramps_id)
+    return applied, events, notes
 
 
 def _name_types_or_refuse(graph, name_type_class):
@@ -705,7 +925,7 @@ def _apply_edits(database, trans, edits, handles, kinds, name_class, surname_cla
         if changed_names:
             person.set_alternate_names(names)
         primary = person.get_primary_name()
-        for field in SCALAR_EDIT_FIELDS:
+        for field in NAME_SCALAR_FIELDS:
             for edit in mine:
                 if edit.get("field") != field:
                     continue
@@ -882,6 +1102,8 @@ def write(dbstate, graph):
     applied = []
     pending_names = []
     edited_people = []
+    edited_events = []
+    edited_notes = []
 
     with DbTxn(("Document: " + str(title))[:80], database) as trans:
         # --- the source ------------------------------------------------------
@@ -1168,10 +1390,25 @@ def write(dbstate, graph):
         # ⭐ After families and BEFORE citations, so a citation in this same
         # graph can be attached to a name added here. Each person is fetched
         # once, every edit on it applied, and it is committed once.
-        if edits:
+        # ⭐ People first, exactly as PR 1 applies them; then events and notes
+        # (PR 2), each record fetched once and committed once.
+        person_edits = [
+            edit
+            for edit in edits
+            if edit.get("field") not in EVENT_EDIT_FIELDS and edit.get("field") != PREPEND
+        ]
+        if person_edits:
             applied, pending_names, edited_people = _apply_edits(
-                database, trans, edits, handles, kinds, Name, Surname, NameType
+                database, trans, person_edits, handles, kinds, Name, Surname, NameType
             )
+        if len(person_edits) != len(edits):
+            StyledText = None
+            if any(edit.get("field") == PREPEND for edit in edits):
+                from gramps.gen.lib import StyledText
+            more, edited_events, edited_notes = _apply_record_edits(
+                database, trans, edits, StyledText
+            )
+            applied = list(applied) + more
 
         # --- citations, attached to whatever they support --------------------
         for spec in graph.get("citations") or []:
@@ -1253,7 +1490,16 @@ def write(dbstate, graph):
     result = {"created": created, "attached": attached, "commits": commits}
     # ⭐ Only for a graph with edits, so every other result is exactly as before.
     if edits:
-        result["edited"] = {"people": list(edited_people)}
+        # ⭐ Only the kinds edited, so a person-only write reads as it did in PR 1.
+        result["edited"] = {
+            kind: list(ids)
+            for kind, ids in (
+                ("people", edited_people),
+                ("events", edited_events),
+                ("notes", edited_notes),
+            )
+            if ids
+        }
         result["edits"] = applied
     return result
 

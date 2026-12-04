@@ -369,7 +369,9 @@ READ_RECORD_DESCRIPTION = (
     "kinds. An ID not in the tree answers found false. A private record is "
     "refused by name. Every list is capped at 25 and says when it is. A person "
     "also carries name_details: each public name's exact given, surname and "
-    "type_key, which propose_edit compares against."
+    "type_key, which propose_edit compares against. A note also carries "
+    "text_sha256, the digest of its whole text, which a propose_edit prepend "
+    "carries as was."
 )
 
 ANCESTORS_DESCRIPTION = (
@@ -478,31 +480,44 @@ PENDING_DOCUMENTS_DESCRIPTION = (
 
 
 PROPOSE_EDIT_DESCRIPTION = """\
-Change named fields of a PERSON already in the tree, as ONE graph. Writes nothing;
-returns a proposal id and a preview. Then approve_document: the owner sees every
-change as before -> after.
+Change named fields of records already in the tree, as ONE graph. Writes
+nothing; returns a proposal id and a preview. Then approve_document: the owner sees every change
+as before -> after.
 
-*** READ THE RECORD FIRST with read_record. Its "name_details" give each name's
-exact "given", "surname" and "type_key"; copy them. A value that does not match
-the tree as it is now REFUSES the whole proposal, at proposal and again at
-approval. ***
+*** READ THE RECORD FIRST with read_record and copy what it shows. A value that
+does not match the tree as it is now REFUSES the whole proposal, at proposal and
+again at approval. ***
 
 The graph is the propose_document graph plus "edits", a list. Each edit has
-"id" (yours), "gramps_id" (the person) and "field", and every value is a string:
+"id" (yours), "gramps_id" and "field"; the field decides the kind of record.
+Every value is a string.
+
+PERSON (copy read_record's "name_details"):
  given:   "was" (the given name now), "now" (the new one)
  surname: "was" (the single surname now, "" for none), "now"
  add_alternate_name:    "given", "surname", "type"
  remove_alternate_name: "given", "surname", "type", exactly as read_record shows
    that alternate name; the server binds it to that exact name
-Only given and surname carry "was"; an added or removed name carries the name
-itself. "type" is one of: Also Known As, Birth Name, Married Name.
+Only given and surname carry "was" here; an added or removed name carries the
+name itself. "type" is one of: Also Known As, Birth Name, Married Name.
 
-One edit per field per person. "now" may not be empty, equal "was", start or
-end with a space, hold two spaces in a row, or hold a tab or line break. The
-primary name cannot be removed, and a surname of more than one part cannot be
-edited. To cite an ADDED name, put its edit id in a citation's "attach_to" (with
-no other target on the same person). No other edit can be cited, and a note
-cannot be attached to an edit. A private person is refused by name.
+EVENT ("was" is read_record's date, place_id or description, "" for none):
+ date:        "was", "now" (Gramps reads it at approval; one it cannot read
+   is refused)
+ place:       "was", "now" (place Gramps IDs, from find_place)
+ description: "was", "now"
+
+NOTE:
+ prepend: "was" (read_record's "text_sha256"), "now" (text put at the top; the
+   existing text stays below it unchanged). Use it to retire or amend a note.
+
+One edit per field per record. "now" may not be empty, equal "was", start or end
+with a space, hold two spaces in a row, or hold a tab; only prepend's "now" may
+hold line breaks, between lines. The primary name cannot be removed, and a
+surname of more than one part cannot be edited. To cite an ADDED name, put its
+edit id in a citation's "attach_to" (with no other target on the same person).
+No other edit can be cited, and a note cannot be attached to an edit. A private
+record is refused by name.
 """
 
 EDITS_BELONG_TO_PROPOSE_EDIT = (
