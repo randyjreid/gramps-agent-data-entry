@@ -495,6 +495,23 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        # ⭐ #328's warning facts, ONLY when there are some, so every answer that
+        # has none is exactly what it was. Local ids and public Gramps IDs only;
+        # no display value, and never a private citation.
+        sourced_answer: dict[str, Any] = {}
+        if resolution.already_sourced:
+            sourced_answer["already_sourced"] = [
+                {
+                    "citation": entry.citation,
+                    "source": entry.source,
+                    "kind": entry.kind,
+                    "target": entry.target,
+                    "target_local": entry.target_local,
+                    "through": list(entry.through),
+                }
+                for entry in resolution.already_sourced
+            ]
+
         # ⭐ The edit verdicts, only for a graph that carries edits, so every
         # existing answer is unchanged (plan C2). ``unappliable`` is each refused
         # edit's reason; ``matched`` is the digest of each name a removal matched,
@@ -520,6 +537,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {
                 **edit_answer,
+                **sourced_answer,
                 "ok": True,
                 "nodes": [
                     {
