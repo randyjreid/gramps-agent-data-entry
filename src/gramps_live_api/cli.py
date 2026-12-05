@@ -355,6 +355,9 @@ HOST_MODULES = (
     # ⚠️ The event slot-name table, for the same reason: ``host.accessor`` reads
     # it to say whether a shared Birth or Death fills a slot (G4 PR 1).
     "core._event_slot_names",
+    # ⚠️ The ChildRefType table, for the same reason: ``host.document`` validates
+    # a ``child_relation`` edit's ``was`` and ``now`` against it (G4 PR 2).
+    "core._child_ref_types",
     # ⚠️ **The render guard and the committed table it reads.**
     # ``host.document`` refuses the approval text at its rendering seam, so a
     # package missing either of these starts no host -- and the one it would

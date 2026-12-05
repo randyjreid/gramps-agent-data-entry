@@ -1510,6 +1510,11 @@ def _link_edit_state(
 
     if field_name == document.DELETE_EVENT:
         return _delete_state(database, parsed, edit, record, state, bound=bound)
+    if field_name in (document.REMOVE_CHILD, document.CHILD_RELATION):
+        child = targets.get(local + document.CHILD_SUFFIX)
+        if child is None:
+            return state()
+        return _child_link_state(database, edit, record, child, state, bound=bound)
     event = targets.get(local + document.LINKED_SUFFIX)
     if event is None:
         return state()
@@ -1591,6 +1596,146 @@ def _link_edit_state(
         references=_name_references(database, ref),
         left_on_event=left,
         left_hidden=hidden,
+    )
+
+
+def _relation_shown(value: typing.Any) -> str:
+    """One side of a PUBLIC ``ChildRef`` as the dialog shows it (plan G4 PR 2).
+
+    ⛔ **By the frozen table, never the translated text**: a built-in type is its
+    key in ``CHILD_RELATION_KEYS`` (``None`` for NONE); a custom type is its own
+    text, as ``read_record`` shows it; any other value is ``Unknown value``.
+    """
+    try:
+        custom = bool(value.is_custom())
+        key = document.child_relation_key(value.value, custom)
+        if key is not None:
+            return document.child_relation_shown(key)
+        return str(value.string) if custom else "Unknown value"
+    except Exception:
+        return document.NOT_READ
+
+
+def _child_link_state(
+    database: typing.Any,
+    edit: dict[str, typing.Any],
+    family: typing.Any,
+    child: typing.Any,
+    state: typing.Callable[..., document.EditState],
+    *,
+    bound: bool,
+) -> document.EditState:
+    """``remove_child`` and ``child_relation`` (plan G4 PR 2): the ChildRef match.
+
+    ⛔ **The candidates are the family's PUBLIC ``ChildRef``s to the child**,
+    ``_public(ref)`` FIRST, the gate ``_family_children`` applies (r1 finding 2).
+    A private ``ChildRef`` is never a candidate, and nothing of it is read past
+    the gate. The index counts every ``ChildRef``, private ones included: it is
+    the writer's position.
+
+    * none: ``matches no child link`` -- the SAME text whether there is no link
+      or only a private one (the C2 private-name precedent);
+    * more than one: ambiguous (r1 finding 3), for both fields;
+    * bound: matched by digest among the public candidates, else stale;
+    * exactly one public, but more than one link to the child counting private
+      ones: ``document.child_link_unchangeable``, which names nothing of the
+      other link (/code-review r1 finding A), unbound and bound alike.
+
+    ``remove_child`` also needs the family exactly once in the child's
+    parent-family list (the writer pops it there). ``child_relation`` refuses a
+    custom side first, then compares ``was`` by VALUE (the owner's ruling).
+    """
+    field_name, family_id = str(edit["field"]), str(edit["gramps_id"])
+    child_id = str(edit["child"])
+    handle = child.get_handle()
+    candidates: list[tuple[int, typing.Any]] = []
+    index = -1
+    total = 0
+    for ref in family.get_child_ref_list():
+        index += 1
+        # ⛔ **Every link to the child is COUNTED, private ones included** (G4 PR 2,
+        # /code-review r1 finding A): a private one is read for its target handle
+        # only, the way ``_event_referrers`` counts private references, and
+        # nothing else of it is read, returned or logged.
+        if ref.ref != handle:
+            continue
+        total += 1
+        if _public(ref) is None:
+            continue
+        candidates.append((index, ref))
+    if bound:
+        candidates = [pair for pair in candidates if _digest(pair[1]) == edit[document.MATCHED]]
+        if len(candidates) != 1:
+            return state(
+                problem=(
+                    f"{field_name} on {family_id}: the child link to {child_id} this proposal "
+                    "matched has changed or is gone"
+                )
+            )
+    elif not candidates:
+        return state(problem=f"{field_name} on {family_id}: matches no child link for {child_id}")
+    elif len(candidates) > 1:
+        return state(
+            problem=(
+                f"{field_name} on {family_id}: matches {len(candidates)} child links for "
+                f"{child_id}, so which one is meant is ambiguous"
+            )
+        )
+    if total > 1:
+        # ⛔ One public link and another the gate withholds (finding A): removing
+        # the public one would leave the family pointing at the child while the
+        # child no longer lists it, and Gramps' Check and Repair keeps only the
+        # FIRST of two links. Refused for both fields, naming nothing of the
+        # other link: no ID, no count (OQ-5's form). The writer's
+        # ``_bound_child_index`` refuses the same case before the transaction.
+        return state(problem=document.child_link_unchangeable(field_name, family_id, child_id))
+    index, ref = candidates[0]
+    if field_name == document.CHILD_RELATION:
+        side = str(edit["side"])
+        relation = ref.get_father_relation() if side == "father" else ref.get_mother_relation()
+        try:
+            key = document.child_relation_key(relation.value, bool(relation.is_custom()))
+        except Exception:
+            key = None
+        if key is None:
+            return state(
+                problem=(
+                    f"child_relation on {family_id}: the {side} relation of {child_id} is not "
+                    "one this tool changes"
+                )
+            )
+        if key != edit["was"]:
+            # ⛔ Value-free ``problem``; the current key goes to the AGENT only,
+            # as C2's stale scalar does: it is what ``read_record`` shows.
+            return state(
+                problem=(
+                    f"child_relation on {family_id}: the {side} relation of {child_id} is no "
+                    "longer the one this edit expects"
+                ),
+                current=key,
+            )
+        return state(before=key, matched=_digest(ref), index=index)
+    positions = [
+        at
+        for at, family_handle in enumerate(child.get_parent_family_handle_list() or [])
+        if family_handle == family.get_handle()
+    ]
+    if len(positions) != 1:
+        return state(
+            problem=(
+                f"remove_child on {family_id}: {child_id} lists {family_id} "
+                f"{len(positions)} times among its parent families, not once"
+            )
+        )
+    return state(
+        matched=_digest(ref),
+        index=index,
+        family_index=positions[0],
+        relations=(
+            _relation_shown(ref.get_father_relation()),
+            _relation_shown(ref.get_mother_relation()),
+        ),
+        references=_name_references(database, ref),
     )
 
 

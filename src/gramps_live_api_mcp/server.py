@@ -186,8 +186,9 @@ not in Gramps' vocabulary and the date will not parse.
 The graph's groups are exactly: people, places, events, source, citations,
 families, notes. Any other top-level key is refused by name.
 propose_edit also takes "edits", to change records already in the tree.
-propose_links takes "edits" that share, remove or delete events, to change which
-records point at which.
+propose_links takes "edits" that share, remove or delete events (and remove
+children or change their relationship type), to change which records point at
+which.
 """
 
 
@@ -532,32 +533,35 @@ record is refused by name.
 
 PROPOSE_LINKS_DESCRIPTION = """\
 Change which records point at which, as ONE graph: share an existing event with
-an existing person, remove a person's reference to an event, or delete an event
-nothing refers to. Writes nothing; returns a proposal id and a preview. Then
-approve_document: the owner sees each change, who is on the event, and who is
-left on it.
+an existing person, remove a person's reference to an event, delete an event
+nothing refers to, remove a child from a family, or change a child's
+relationship type. Writes nothing; returns a proposal id and a preview. Then
+approve_document, where the owner sees each change.
 
-*** READ FIRST with read_record (a person's events, an event's participants).
-The server binds each removal and delete to what the tree holds now; if the
-tree has changed by approval, nothing is written. ***
+*** READ FIRST with read_record (a person's events, an event's participants, a
+family's children). The server binds each edit but a share to what the tree
+holds now; if it has changed by approval, nothing is written. ***
 
 The graph is the propose_document graph plus "edits", a list. Each edit has
-"id" (yours), "gramps_id" and "field". Every value is a string.
+"id" (yours), "gramps_id", "field". Every value is a string.
 
  share_event:  "gramps_id" = the PERSON, "event" (an event Gramps ID), "role"
    (as for a new event; "" is Primary). A Birth or Death fills the person's
    birth or death slot when it is empty.
  remove_event: "gramps_id" = the PERSON, "event". Removes that person's one
-   reference to the event. The event stays in the tree, even with nobody left
-   on it.
+   reference to the event. The event stays in the tree.
  delete_event: "gramps_id" = the EVENT. Refused while anything still refers
    to it (a person, a family, a note's link): remove a person's reference
    first, in the same proposal.
    Its citations, notes and place stay in the tree.
+ remove_child: "gramps_id" = the FAMILY, "child" (a person). Both stay.
+ child_relation: "gramps_id" = the FAMILY, "child", "side" (father or
+   mother), "was" and "now" as read_record shows them ("" is None; a custom
+   type is refused).
 
-To MOVE an event from one person to another: share_event to the new person and
-remove_event from the old one, in one proposal. To delete an event someone is
-on: remove_event, then delete_event, in one proposal.
+To MOVE an event: share_event to the new person and remove_event from the old
+one, in one proposal. To delete an event someone is on: remove_event, then
+delete_event, in one proposal.
 
 One link edit per person and event. A delete cannot be combined with a share
 or a field edit of the same event. Field changes (names, dates, places, notes)
