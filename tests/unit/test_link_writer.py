@@ -499,3 +499,23 @@ def test_edit_befores_records_each_link_edits_before_value() -> None:
     assert befores[1]["before"]["index"] == 1
     assert befores[1]["before"]["birth_ref_index"] == 0
     assert befores[2]["before"]["event"]["gramps_id"] == "E8001"
+
+
+def test_codex_r1_an_unparsed_attachment_to_a_deleted_event_is_refused_before_the_txn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reviewer's case, handed to the writer without ``parse``: refused, nothing written."""
+    log = Log()
+    tree = world(log)
+    graph = dict(
+        events=[dict(id="e1", gramps_id="E8001")],
+        citations=[dict(id="c1", gramps_id="C8001", attach_to=["e1"])],
+        edits=[remove(tree), delete(tree)],
+    )
+    install_link_gramps(monkeypatch, log)
+    before = snapshot(tree)
+    log.calls.clear()
+    with pytest.raises(ValueError) as refused:
+        WRITER.write(DbState(tree), graph)
+    assert "'e1'" in str(refused.value) and "'d1'" in str(refused.value)
+    assert log.calls == [] and snapshot(tree) == before

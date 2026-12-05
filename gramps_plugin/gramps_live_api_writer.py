@@ -974,6 +974,31 @@ def _link_edit_before(database, edit, edits):
     return entry
 
 
+def _deleted_events_not_attached_or_refuse(graph, edits):
+    """⛔ ``parse``'s refusal, the writer's own line (G4 PR 1, Codex r1). Before ``DbTxn``.
+
+    An ``events`` node naming an event this graph deletes would be attached to
+    after the link pass deleted it, so its attachments would be reported and
+    never made. ``parse`` refuses that graph; this refuses it again because the
+    writer is reachable with a graph the package did not validate (the place
+    revisit guard's precedent). Only a graph with link edits can reach it.
+    """
+    deleted = {
+        str(edit.get("gramps_id")): edit.get("id")
+        for edit in edits
+        if edit.get("field") == DELETE_EVENT
+    }
+    if not deleted:
+        return
+    for spec in graph.get("events") or []:
+        gramps_id = spec.get("gramps_id")
+        if isinstance(gramps_id, str) and gramps_id in deleted:
+            raise ValueError(
+                f"event {spec.get('id')!r} names {gramps_id}, which the edit "
+                f"{deleted[gramps_id]!r} deletes. Nothing has been written."
+            )
+
+
 def _shared_role_shown(role):
     """``document.share_role_shown``'s twin: what the dialog showed, for the journal."""
     return str(role or "").strip() or "Primary"
@@ -1402,6 +1427,7 @@ def write(dbstate, graph):
 
         _name_types_or_refuse(graph, NameType)
         edit_befores(dbstate, graph)
+        _deleted_events_not_attached_or_refuse(graph, edits)
     applied = []
     pending_names = []
     edited_people = []

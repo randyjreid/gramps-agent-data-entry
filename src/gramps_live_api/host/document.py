@@ -1670,7 +1670,7 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     # ⛔ **The edits, after the structural refusals and before the
     # committed-change rule** (plan C2): specific before general.
     _check_edits(edits, bound=bound)
-    _check_links(edits, known)
+    _check_links(edits, known, events)
     _check_name_targets(citations, people, edits, kind_of)
 
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
@@ -1929,7 +1929,11 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
         mine[triple] = str(edit["id"])
 
 
-def _check_links(edits: Sequence[dict[str, Any]], known: set[str]) -> None:
+def _check_links(
+    edits: Sequence[dict[str, Any]],
+    known: set[str],
+    events: Sequence[dict[str, Any]] = (),
+) -> None:
     """⛔ The refusals between link edits (plan G4), each naming the edit ids.
 
     Runs after ``_check_edits``, so every link edit here already has its exact
@@ -1937,6 +1941,13 @@ def _check_links(edits: Sequence[dict[str, Any]], known: set[str]) -> None:
     removal of the same pair; a delete of an event a share in this graph
     targets, or that a C2 edit changes; the same event deleted twice; and a
     graph whose own local ids include a link's synthetic ``<id>:event``.
+
+    ⛔ **And an ``events`` node naming an event this graph deletes** (G4 PR 1,
+    Codex r1). The link pass deletes before the citations and notes passes, so
+    an attachment to that node was shown and reported and never made. Probed:
+    that node is the ONE channel by which a graph reaches an existing event --
+    a citation or note reaches a record only through a local id, and an edit id
+    is refused as a target -- so refusing it closes the class.
     """
     pairs: dict[tuple[str, str], tuple[str, str]] = {}
     shared: dict[str, str] = {}
@@ -1986,6 +1997,14 @@ def _check_links(edits: Sequence[dict[str, Any]], known: set[str]) -> None:
             raise GraphInvalid(
                 f"the edit {local!r} deletes {gramps_id}, which the edit "
                 f"{changed[gramps_id]!r} changes. Leave one of them out."
+            )
+    for event in events:
+        named = event.get("gramps_id")
+        if isinstance(named, str) and named in deleted:
+            raise GraphInvalid(
+                f"event {event.get('id')!r} names {named}, which the edit "
+                f"{deleted[named]!r} deletes. A record being deleted cannot also be "
+                "attached to; leave one of them out."
             )
 
 

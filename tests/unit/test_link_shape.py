@@ -260,3 +260,39 @@ def test_the_attached_event_refusal_points_to_propose_links() -> None:
 
 def test_a_link_edit_alone_is_a_committed_change() -> None:
     document.parse(dict(edits=[delete()]))
+
+
+# ---------------------------------------------------------------------------
+# Codex r1: a node naming an event this graph deletes (the one channel, probed)
+# ---------------------------------------------------------------------------
+
+_SOURCE = dict(id="src", title="Invented register")
+_NODE = dict(id="e1", gramps_id="E8001")
+
+_DELETED_EVENT_NODES: dict[str, dict[str, Any]] = dict(
+    attached_citation=dict(
+        events=[_NODE], citations=[dict(id="c1", gramps_id="C8001", attach_to=["e1"])]
+    ),
+    created_citation=dict(
+        source=_SOURCE, events=[_NODE], citations=[dict(id="c1", source="src", attach_to=["e1"])]
+    ),
+    note=dict(events=[_NODE], notes=[dict(text="An invented note.", attach_to=["e1"])]),
+    bare_node=dict(events=[_NODE]),
+)
+
+
+@pytest.mark.parametrize("shape", sorted(_DELETED_EVENT_NODES))
+def test_an_event_node_naming_a_deleted_event_is_refused(shape: str) -> None:
+    body = dict(_DELETED_EVENT_NODES[shape], edits=[delete()])
+    message = refused(body)
+    assert "'e1'" in message and "'d1'" in message and "E8001" in message
+    assert "deletes" in message
+
+
+def test_an_event_node_naming_a_different_event_is_not_refused_by_the_delete() -> None:
+    body = dict(
+        events=[dict(id="e1", gramps_id="E8009")],
+        citations=[dict(id="c1", gramps_id="C8001", attach_to=["e1"])],
+        edits=[remove(), delete()],
+    )
+    document.parse(body)
