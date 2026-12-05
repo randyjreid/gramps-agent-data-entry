@@ -737,8 +737,8 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
 
     ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
     one ``idle_add`` callback may do). One keyed lookup per requested node, per
-    edit target and per event a link edit names. Beyond those, every read walks a
-    record **the graph names**, and none walks the tree:
+    edit target and per event or child a link edit names. Beyond those, every
+    read walks a record **the graph names**, and none walks the tree:
 
     - a person's birth event; an event's place; a citation's source; a family's
       parents, each parent's birth event, and one read per child
@@ -752,8 +752,14 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
       citation of an existing source is attached to. **Each such record is
       walked once per call, however many new citations reach it**
       (``_already_sourced``);
-    - for an edit, its target's own lists and, for an event, the records
-      referring to it (``_edit_states`` and the helpers it calls).
+    - for an edit (``_edit_states`` and the helpers it calls): its target's own
+      lists; for a place edit, the event's current place and one keyed lookup
+      of the new place, each with its display; for an edited, shared, removed
+      or deleted event, every record referring to it (backlinks), each with its
+      event list and, where it is shown, its display as above; for a deleted
+      event, its own citations, notes and place; for a removed name, a removed
+      event reference or a child link, the citations and notes on it; and for a
+      child link, the child's parent-family list.
 
     A document names a handful of records, but **one record can hold hundreds of
     citations or events, so the cost scales with the records named, not with the
