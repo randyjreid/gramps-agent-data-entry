@@ -740,8 +740,9 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     edit target and per event a link edit names. Beyond those, every read walks a
     record **the graph names**, and none walks the tree:
 
-    - a person's birth event; an event's place; a family's parents, each
-      parent's birth event, and one read per child (``_display_of``);
+    - a person's birth event; an event's place; a citation's source; a family's
+      parents, each parent's birth event, and one read per child
+      (``_display_of``);
     - one read per child of a family named by ``gramps_id`` (``_children_of``);
     - every event of a person the proposal adds an event to, and each one's
       place (``_prior_events_of``);
