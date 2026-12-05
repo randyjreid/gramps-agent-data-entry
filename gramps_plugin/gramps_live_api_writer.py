@@ -453,6 +453,17 @@ CITATION_FIELDS = (REMOVE_CITATION, DELETE_CITATION)
 ``LINK_FIELDS`` above is unchanged: its own binding test asserts tuple equality."""
 
 _ALL_LINK_FIELDS = LINK_FIELDS + CITATION_FIELDS
+"""The link and citation fields (G4). Its own binding test asserts it is exactly
+those two tables; every field the link pass handles is ``_LINK_PASS_FIELDS``."""
+
+ADD_PARENT = "add_parent"
+FAMILY_FIELDS = (ADD_PARENT,)
+"""The family fields this writer applies (plan M7 PR A). A copy of the package's
+``FAMILY_FIELDS`` keys, bound by ``tests/unit/test_link_writer.py``. ``LINK_FIELDS``,
+``CITATION_FIELDS`` and ``_ALL_LINK_FIELDS`` above are unchanged: their binding
+tests assert tuple equality."""
+
+_LINK_PASS_FIELDS = _ALL_LINK_FIELDS + FAMILY_FIELDS
 """Every field the link pass and its pre-flight handle: the machinery sites' test."""
 
 

@@ -473,24 +473,52 @@ FROM_SUFFIX = ":from"
 """The synthetic local id of the record a ``remove_citation`` names: ``<edit id>:from``."""
 
 
+ADD_PARENT = "add_parent"
+
+FAMILY_FIELDS: dict[str, str] = dict(
+    add_parent="family",
+)
+"""⭐ **The edits that change a family's own members** (plan M7, PR A: M6 step 1),
+and the kind of record each names by ``gramps_id``.
+
+⛔ **A sibling of ``LINK_FIELDS`` and ``CITATION_FIELDS``, never a part of
+either** (plan M7, section 2): neither tool's description has room, so these are
+proposed through ``propose_family_edits``, which refuses every other field.
+Every machinery site asks ``is_link_field``, which reads all three tables; the
+routing sites (``_wrong_tool``) keep each table on its own tool."""
+
+FAMILY_KEYS: dict[str, frozenset[str]] = dict(
+    add_parent=frozenset({"id", "gramps_id", "field", "person", "side"}),
+)
+"""⛔ Exactly the keys each family edit accepts, as the AGENT sends it. Bound:
+``matched`` is the server's (``MATCHED_FIELDS``)."""
+
+FAMILY_LABELS: dict[str, str] = dict(
+    add_parent="add an existing person as a family's missing father or mother",
+)
+
+PERSON_SUFFIX = ":person"
+"""The synthetic local id of the person an ``add_parent`` names: ``<edit id>:person``."""
+
+
 def is_link_field(field_name: Any) -> bool:
-    """⛔ True for a field of ``LINK_FIELDS`` or ``CITATION_FIELDS``.
+    """⛔ True for a field of ``LINK_FIELDS``, ``CITATION_FIELDS`` or ``FAMILY_FIELDS``.
 
     The one test every MACHINERY site makes (parse, resolution, the dialog, the
-    writer), so the citation fields ride the link machinery whole. The two
-    ROUTING sites keep the tables apart: each tool refuses the other's fields.
+    writer), so the citation and family fields ride the link machinery whole.
+    The ROUTING sites keep the tables apart: each tool refuses the others' fields.
     """
     return isinstance(field_name, str) and (
-        field_name in LINK_FIELDS or field_name in CITATION_FIELDS
+        field_name in LINK_FIELDS or field_name in CITATION_FIELDS or field_name in FAMILY_FIELDS
     )
 
 
 def field_kind(field_name: Any) -> str | None:
-    """⛔ The kind of record an edit's field changes, from ANY of the three tables, or ``None``.
+    """⛔ The kind of record an edit's field changes, from ANY of the four tables, or ``None``.
 
     The one combined accessor (plan G4, OQ-1): ``EDIT_FIELDS`` stays the C2
-    declaration, byte-identical, and ``LINK_FIELDS`` and ``CITATION_FIELDS`` sit
-    beside it.
+    declaration, byte-identical, and ``LINK_FIELDS``, ``CITATION_FIELDS`` and
+    ``FAMILY_FIELDS`` sit beside it.
     """
     if not isinstance(field_name, str):
         return None
@@ -498,6 +526,7 @@ def field_kind(field_name: Any) -> str | None:
         EDIT_FIELDS.get(field_name)
         or LINK_FIELDS.get(field_name)
         or CITATION_FIELDS.get(field_name)
+        or FAMILY_FIELDS.get(field_name)
     )
 
 
@@ -538,6 +567,7 @@ MATCHED_FIELDS: frozenset[str] = frozenset(
         CHILD_RELATION,
         REMOVE_CITATION,
         DELETE_CITATION,
+        ADD_PARENT,
     }
 )
 """⛔ **Every field bound to what the tree held at proposal** (plan G4, generalising
@@ -2027,10 +2057,15 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 + ", ".join(repr(name) for name in LINK_FIELDS)
                 + ", and, through propose_citation_edits: "
                 + ", ".join(repr(name) for name in CITATION_FIELDS)
+                + ", and, through propose_family_edits: "
+                + ", ".join(repr(name) for name in FAMILY_FIELDS)
                 + "."
             )
         allowed = set(
-            EDIT_KEYS.get(field_name) or LINK_KEYS.get(field_name) or CITATION_KEYS[field_name]
+            EDIT_KEYS.get(field_name)
+            or LINK_KEYS.get(field_name)
+            or CITATION_KEYS.get(field_name)
+            or FAMILY_KEYS[field_name]
         )
         if is_link_field(field_name) and field_name in MATCHED_FIELDS:
             if bound:
