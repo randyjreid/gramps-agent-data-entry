@@ -359,6 +359,20 @@ Positions count from 0 in the person's list of event references, as Gramps' Even
 | `remove_child` | Open the family named by `gramps_id`. Put the child link in `restore.ref` back (the child, both relationship types, its privacy and its own citations and notes) **at position `restore.index`** in the family's children, then put the family back **at position `restore.family_index`** in the child's parent families (position 0 is the child's main parents). Neither the person nor the family was deleted |
 | `child_relation` | Open the family. On the child link at position `restore.index`, set the `restore.side` relationship (`father` or `mother`) back to `restore.relation` (its `value` is the `ChildRefType`: 0 None, 1 Birth, 2 Adopted, 3 Stepchild, 4 Sponsored, 5 Foster, 6 Unknown) |
 
+A proposal made with `propose_citation_edits` (merging a duplicate citation) records its edits the
+same way. Its `edits` hold the citation removals, for each record from the highest position down,
+then the citation deletes, last. Its `attached_to_existing` holds the kept citation if the proposal
+attached one, which the write did AFTER the removals and deletes.
+
+| `field` | What to do |
+| --- | --- |
+| `remove_citation` | Open the record named by `restore.from`, of kind `restore.kind` (`person`, `event`, `family` or `place`). Put the citation `restore.citation_id` back **at position `restore.index`** in that record's own citations (its Citations tab, not a name's or an event reference's). Positions count from 0 |
+| `delete_citation` | Re-create the citation from `restore.citation`, which holds the whole citation as Gramps stored it: its handle, Gramps ID, page, date, confidence, source, notes, media and attributes. In Gramps' own interpreter, `json_utils.data_to_object(restore.citation)` rebuilds it and `add_citation(citation, trans, set_gid=False)` puts it back with its handle and Gramps ID (measured on Gramps 6.0.8: every field comes back equal except its change time, which Gramps sets to the moment of the restore, as it does on every save) |
+
+**Undo a merge in reverse:** first take the kept citation (in `attached_to_existing`) off the record
+it was attached to, then undo the `delete_citation`, then each `remove_citation`, last entry first.
+A citation's source, notes and media are untouched by a delete, so nothing else needs putting back.
+
 ⚠️ **An event's citations, notes and place are untouched by a delete or a removal.** The dialog said
 they stay in the tree. A removed reference's own citations and notes are inside `restore.ref`, and
 come back with it. A removed child link's own citations and notes are inside `restore.ref` the same

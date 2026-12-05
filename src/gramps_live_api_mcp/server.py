@@ -65,6 +65,7 @@ TOOL_NAMES = frozenset(
         "propose_document",
         "propose_edit",
         "propose_links",
+        "propose_citation_edits",
         "approve_document",
         "find_people",
         "find_place",
@@ -90,7 +91,8 @@ TOOL_NAMES = frozenset(
 """The whole surface, and the tests assert the server's own answer equals this.
 
 ⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
-then twenty, then twenty-one, then twenty-two, and it is now twenty-three**, and the
+then twenty, then twenty-one, then twenty-two, then twenty-three, and it is now
+twenty-four**, and the
 number was never the invariant.
 What criterion 1 is actually about survives the note flow's retirement
 unchanged: the surface is asserted against what the server exposes rather than against a comment.
@@ -189,6 +191,8 @@ propose_edit also takes "edits", to change records already in the tree.
 propose_links takes "edits" that share, remove or delete events (and remove
 children or change their relationship type), to change which records point at
 which.
+propose_citation_edits takes "edits" that remove a citation from a record or
+delete one, to merge a duplicate citation.
 """
 
 
@@ -465,7 +469,8 @@ DOCUMENT_STATUS_DESCRIPTION = (
     "sent); withdrawn (withdraw_document was called; it can never be approved); "
     "dispatched (Gramps has it, dialog not yet open); shown (dialog open); "
     "written, with the Gramps IDs created and attached, edited when existing "
-    "records were changed, and deleted when events were deleted; unchanged (approved, but "
+    "records were changed, and deleted when events were deleted (citations too); unchanged "
+    "(approved, but "
     "the tree already held everything); cancelled; refused (reason says why); "
     "failed (an error before writing, nothing written); unknown (nothing recorded "
     "says how it ended, e.g. Gramps closed or is still finishing: check the tree "
@@ -570,6 +575,45 @@ refused by name; a delete refused because of a record you cannot see says only
 that the event is still in use.
 """
 
+PROPOSE_CITATION_EDITS_DESCRIPTION = """\
+Remove a citation from a record, or delete a citation nothing cites, as ONE
+graph: how a DUPLICATE citation is merged into the one kept. Writes nothing;
+returns a proposal id and a preview. Then approve_document, where the owner
+sees each change.
+
+*** READ FIRST: list_citations on each record (person, event, family or
+place) to see what it cites. The server binds each edit to the citation as
+the tree holds it now; if it has changed by approval, nothing is written. ***
+
+The graph is the propose_document graph plus "edits", a list. Each edit has
+"id" (yours), "gramps_id", "field". Every value is a string.
+
+ remove_citation: "gramps_id" = the CITATION, "from" (the Gramps ID of a
+   record citing it), "from_kind" (person, event, family or place). Removes
+   it from that record's own citations only, never from a part of it (a
+   name, an event reference, an attribute). The citation stays in the tree.
+ delete_citation: "gramps_id" = the CITATION. Refused while anything still
+   cites it: remove it from each record first, in the same proposal. Its
+   source, notes and media stay in the tree.
+
+To MERGE a duplicate into the citation you keep, in one proposal, for each
+record citing the duplicate:
+ 1. attach the kept one: a "citations" node with its "gramps_id" and
+    "attach_to" naming that record's node (leave this out if the record
+    already cites it; attaching it again is refused);
+ 2. remove_citation the duplicate from that record;
+then 3. delete_citation the duplicate. If that delete is refused naming a
+record you removed it from, the duplicate is also inside a part of that
+record, which this tool cannot change: leave the delete out.
+
+One edit per citation and record, and one delete per citation; a citations
+node may not name a citation being deleted. Event and child links go
+through propose_links, field changes through propose_edit; this tool
+refuses both. A private record is refused by name; a delete refused because
+of anything but a visible person, event, family or place says only that it is
+still in use.
+"""
+
 
 def _wrong_tool(graph: Any, fields: Mapping[str, str], tool: str, other: str) -> None:
     """⛔ Refuse an edit whose field belongs to the OTHER tool, naming it (plan G4).
@@ -668,9 +712,11 @@ class Tools:
         differs, because ``propose_document``'s has no room left to document
         ``edits``.
 
-        ⛔ **A link edit is refused, naming ``propose_links``** (plan G4).
+        ⛔ **A link edit is refused, naming ``propose_links``** (plan G4), and a
+        citation edit, naming ``propose_citation_edits`` (PR 3).
         """
         _wrong_tool(graph, document.LINK_FIELDS, "propose_edit", "propose_links")
+        _wrong_tool(graph, document.CITATION_FIELDS, "propose_edit", "propose_citation_edits")
         return self._propose(graph)
 
     def propose_links(self, graph: dict[str, object]) -> dict[str, object]:
@@ -679,9 +725,24 @@ class Tools:
         ⭐ **The same backend as ``propose_edit``** (plan G4): one parse, one
         resolution, one store, then ``approve_document``. Its own description,
         because ``propose_edit``'s had 62 characters left. ⛔ A field edit is
-        refused, naming ``propose_edit``.
+        refused, naming ``propose_edit``, and a citation edit, naming
+        ``propose_citation_edits`` (PR 3).
         """
         _wrong_tool(graph, document.EDIT_FIELDS, "propose_links", "propose_edit")
+        _wrong_tool(graph, document.CITATION_FIELDS, "propose_links", "propose_citation_edits")
+        return self._propose(graph)
+
+    def propose_citation_edits(self, graph: dict[str, object]) -> dict[str, object]:
+        """Validate citation edits -- remove from a record, delete -- and store them for approval.
+
+        ⭐ **The same backend as ``propose_links``** (plan G4 PR 3, OQ-A option C):
+        one parse, one resolution, one store, then ``approve_document``. Its own
+        description, because ``propose_links``' had 2 characters left. ⛔ A field
+        edit is refused, naming ``propose_edit``, and a link edit, naming
+        ``propose_links``.
+        """
+        _wrong_tool(graph, document.EDIT_FIELDS, "propose_citation_edits", "propose_edit")
+        _wrong_tool(graph, document.LINK_FIELDS, "propose_citation_edits", "propose_links")
         return self._propose(graph)
 
     def _propose(self, graph: dict[str, object]) -> dict[str, object]:
@@ -874,7 +935,9 @@ class Tools:
         ⛔ **One exception, by the owner's ruling (OQ-6, 4 Dec 2026):
         ``deleted``** lists the journal's IDs UNCHECKED, whatever ``/visible``
         answers, because the tree no longer holds a deleted event to check. A
-        deleted event was public when deleted; every other ID is checked.
+        deleted event was public when deleted; every other ID is checked. The
+        same ruling covers a deleted citation (OQ-C, 5 Dec 2026): a private one
+        is refused by name, so one deleted was public when deleted.
         """
         if not outcomes.valid(proposal_id):
             raise proposals.ProposalNotFound(
@@ -905,8 +968,9 @@ class Tools:
         # ⛔ ``deleted`` is the journal's IDs UNCHECKED (OQ-6, the owner's ruling,
         # 4 Dec 2026): ``/visible`` drops an ID the tree no longer holds, which is
         # every deleted one. A deleted event was public when deleted (a private
-        # one is refused), and its Gramps ID is not tree content. Present only
-        # when the write deleted something (BR-3).
+        # one is refused), and its Gramps ID is not tree content; a deleted
+        # citation likewise (OQ-C). Present only when the write deleted
+        # something (BR-3).
         return answer
 
     def withdraw_document(self, proposal_id: str) -> dict[str, object]:
@@ -1385,6 +1449,10 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="propose_links", description=PROPOSE_LINKS_DESCRIPTION)
     def propose_links(graph: dict[str, object]) -> dict[str, object]:
         return tools.propose_links(graph)
+
+    @server.tool(name="propose_citation_edits", description=PROPOSE_CITATION_EDITS_DESCRIPTION)
+    def propose_citation_edits(graph: dict[str, object]) -> dict[str, object]:
+        return tools.propose_citation_edits(graph)
 
     @server.tool(name="approve_document", description=APPROVE_DOCUMENT_DESCRIPTION)
     def approve_document(proposal_id: str) -> dict[str, object]:

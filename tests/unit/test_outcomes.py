@@ -473,3 +473,23 @@ def test_g4_deleted_is_merged_from_journals_and_omitted_when_empty() -> None:
 
 def test_g4_deleted_existing_is_a_journal_field() -> None:
     assert "deleted_existing" in outcomes.JOURNAL_FIELDS
+
+
+def test_pr3_deleted_citations_merge_beside_events() -> None:
+    """G4 PR 3: ``deleted`` carries any kind the writer reports, citations included."""
+    journals = [
+        (f"a-1-{ID}-document.json", dict(commits=2, deleted_existing={"citations": ["C9002"]})),
+        (
+            f"b-2-{ID}-document.json",
+            dict(commits=1, deleted_existing={"events": ["E9002"], "citations": ["C9004"]}),
+        ),
+    ]
+    answer = outcomes.decide(ID, journals=journals, ended=None, live=None, store="claimed")
+    assert answer["deleted"] == {"citations": ["C9002", "C9004"], "events": ["E9002"]}
+
+
+def test_pr3_the_summary_counts_deleted_citations() -> None:
+    from gramps_live_api.host import document
+
+    assert document.summarise_deleted({"citations": ["C9002"]}) == "deleted 1 citations"
+    assert document.summarise_edited({"places": ["P9001"]}) == "edited 1 places"

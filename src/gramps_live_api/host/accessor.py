@@ -736,33 +736,23 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     defeat the only check there is.
 
     ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
-    one ``idle_add`` callback may do). One keyed lookup per requested node, per
-    edit target and per event or child a link edit names. Beyond those, every
-    read walks a record **the graph names**, and none walks the tree:
+    one ``idle_add`` callback may do). **No call iterates a table of the tree.**
+    Every database read is one of:
 
-    - a person's birth event; an event's place; a citation's source; a family's
-      parents, each parent's birth event, and one read per child
-      (``_display_of``);
-    - one read per child of a family named by ``gramps_id`` (``_children_of``);
-    - every event of a person the proposal adds an event to, and each one's
-      place (``_prior_events_of``);
-    - each attached citation's targets' citation-handle lists, membership only
-      (``_already_cited``);
-    - for #328, one read per citation held by each existing record that a NEW
-      citation of an existing source is attached to. **Each such record is
-      walked once per call, however many new citations reach it**
-      (``_already_sourced``);
-    - for an edit (``_edit_states`` and the helpers it calls): its target's own
-      lists; for a place edit, the event's current place and one keyed lookup
-      of the new place, each with its display; for an edited, shared, removed
-      or deleted event, every record referring to it (backlinks), each with its
-      event list and, where it is shown, its display as above; for a deleted
-      event, its own citations, notes and place; for a removed name, a removed
-      event reference or a removed child link, the citations and notes on it;
-      and for a removed child link, the child's parent-family list.
+    - a lookup by Gramps ID of a record the graph names: a node with a
+      ``gramps_id``, an edit's target, the event, child or record a link or
+      citation edit names, or a place edit's new place (``_by_gramps_id``);
+    - ``find_backlink_handles`` on a record the graph names;
+    - a lookup by handle of one of those backlinks, or of a record reached from
+      a record already read by following a handle it holds (a reference, a
+      citation, a note, a place, a source, a parent or a child).
 
-    A document names a handful of records, but **one record can hold hundreds of
-    citations or events, so the cost scales with the records named, not with the
+    The helpers that make them are ``_by_gramps_id``, ``_display_of``,
+    ``_children_of``, ``_prior_events_of``, ``_already_sourced`` and
+    ``_edit_states`` with the functions it calls. A
+    document names a handful of records, but **one record can hold, or be
+    referred to by, hundreds of others, so the cost grows with the records the
+    graph names, what they hold and what refers to them, not with the
     document's length.**
 
     A node that does not resolve comes back with ``found=False`` rather than
@@ -1029,7 +1019,7 @@ def _edit_states(
         record = targets.get(local)
         if record is None:
             continue
-        if edit["field"] in document.LINK_FIELDS:
+        if document.is_link_field(edit["field"]):
             states.append(_link_edit_state(database, parsed, edit, targets, bound=bound))
             continue
         kind = document.EDIT_FIELDS[str(edit["field"])]
@@ -1516,6 +1506,13 @@ def _link_edit_state(
 
     if field_name == document.DELETE_EVENT:
         return _delete_state(database, parsed, edit, record, state, bound=bound)
+    if field_name == document.DELETE_CITATION:
+        return _citation_delete_state(database, parsed, edit, record, state, bound=bound)
+    if field_name == document.REMOVE_CITATION:
+        holder = targets.get(local + document.FROM_SUFFIX)
+        if holder is None:
+            return state()
+        return _citation_remove_state(edit, record, holder, state, bound=bound)
     if field_name in (document.REMOVE_CHILD, document.CHILD_RELATION):
         child = targets.get(local + document.CHILD_SUFFIX)
         if child is None:
@@ -1856,6 +1853,257 @@ def _delete_state(
     )
 
 
+# ---------------------------------------------------------------------------
+# Citation edits (plan G4 PR 3): take a citation off a record's own list, and
+# delete a citation nothing cites. ⛔ Every ``problem`` is value-free.
+# ---------------------------------------------------------------------------
+
+_CITING_CLASSES = {"Person": "person", "Event": "event", "Family": "family", "Place": "place"}
+"""The backlink classes whose citations this tool reads, part by part. Any other
+class (Media, Source, Citation, Repository, Note) remains, unnamed."""
+
+
+class _Citing(typing.NamedTuple):
+    """One record that cites a citation, as far as privacy lets it be read.
+
+    ⛔ ``gramps_id`` is ``None`` for a PRIVATE record or a backlink of another
+    class, whose citations are never read. For a public record: ``own`` counts
+    the handle in its OWN list; ``nested`` and ``nested_private`` count it in its
+    parts (a name, an event reference, an attribute, ...), recursively, where an
+    occurrence is private when any part on its path is. A private part is read
+    only for whether its list holds the handle, to be counted: nothing of it is
+    rendered, returned or logged (the ``_Referrer`` doctrine).
+    """
+
+    kind: str
+    gramps_id: str | None
+    own: int
+    nested: int
+    nested_private: int
+
+
+def _citations_in_parts(obj: typing.Any, handle: str, hidden: bool) -> tuple[int, int]:
+    """``(public, private)`` occurrences of ``handle`` in ``obj``'s parts, every level.
+
+    ⭐ **Walks ``get_citation_child_list`` itself**, never Gramps'
+    ``get_all_citation_lists``, which the PR 3 probe measured MUTATING the
+    record's own list, and which stops at two levels.
+    """
+    public = private = 0
+    for part in obj.get_citation_child_list() or []:
+        inside = hidden or _public(part) is None
+        held = sum(1 for cited in part.get_citation_list() or [] if cited == handle)
+        if inside:
+            private += held
+        else:
+            public += held
+        more_public, more_private = _citations_in_parts(part, handle, inside)
+        public += more_public
+        private += more_private
+    return public, private
+
+
+def _citation_referrers(database: typing.Any, citation: typing.Any) -> list[_Citing]:
+    """Every record citing ``citation``, per ``find_backlink_handles``. ⛔ Raises on failure.
+
+    The PR 3 probe measured, on Gramps 6.0.8, that a citation held anywhere in a
+    record's parts, two levels deep included, is a backlink of the PRIMARY
+    record, and that a Note linking to it is a backlink of class Note.
+    """
+    handle = citation.get_handle()
+    out: list[_Citing] = []
+    seen = set()
+    for class_name, other in database.find_backlink_handles(handle):
+        if (class_name, other) in seen:
+            continue
+        seen.add((class_name, other))
+        kind = _CITING_CLASSES.get(class_name)
+        if kind == "person":
+            record = _public(database.get_person_from_handle(other))
+        elif kind == "event":
+            record = _public(database.get_event_from_handle(other))
+        elif kind == "family":
+            record = _public(database.get_family_from_handle(other))
+        elif kind == "place":
+            record = _public(database.get_place_from_handle(other))
+        else:
+            out.append(_Citing("other", None, 0, 0, 0))
+            continue
+        if record is None:
+            out.append(_Citing(kind, None, 0, 0, 0))
+            continue
+        own = sum(1 for cited in record.get_citation_list() or [] if cited == handle)
+        nested, nested_private = _citations_in_parts(record, handle, False)
+        out.append(_Citing(kind, str(record.get_gramps_id()), own, nested, nested_private))
+    return out
+
+
+def _citation_still_in_use(gramps_id: str) -> str:
+    """⛔ The generic citation delete refusal (OQ-5's form). The writer's twin is bound."""
+    return f"delete_citation on {gramps_id}: this citation is still in use and cannot be deleted"
+
+
+CITATION_IN_A_PART = (
+    "a citation inside a part of a record (a name, an event reference) cannot be removed "
+    "by this tool"
+)
+"""Appended when a NAMED holder still cites the citation inside a public part (OQ-D)."""
+
+
+def _citation_remove_state(
+    edit: dict[str, typing.Any],
+    citation: typing.Any,
+    holder: typing.Any,
+    state: typing.Callable[..., document.EditState],
+    *,
+    bound: bool,
+) -> document.EditState:
+    """``remove_citation`` (PR 3): the holder's OWN list holds the citation exactly once.
+
+    ⛔ **The own list only**, never a part: the count is of ``get_citation_list()``
+    and nothing else, so "absent", "held only inside a part" and "held only
+    inside a private part" give one identical text (the C2 private-name
+    precedent). More than once is ambiguous. ``matched`` is the CITATION's digest
+    (OQ-E); bound, the digest must be equal AND the own count still one.
+    """
+    citation_id, from_id = str(edit["gramps_id"]), str(edit["from"])
+    handle = citation.get_handle()
+    positions = [
+        index for index, cited in enumerate(holder.get_citation_list() or []) if cited == handle
+    ]
+    digest = _digest(citation)
+    if bound:
+        if len(positions) != 1 or digest != edit[document.MATCHED]:
+            return state(
+                problem=(
+                    f"remove_citation on {citation_id}: the citation this proposal matched, or "
+                    f"its one reference on {from_id}, has changed or is gone"
+                )
+            )
+    elif not positions:
+        return state(
+            problem=(
+                f"remove_citation on {citation_id}: {from_id} holds no citation reference to "
+                "it that this tool can remove"
+            )
+        )
+    elif len(positions) > 1:
+        return state(
+            problem=(
+                f"remove_citation on {citation_id}: {from_id} holds it {len(positions)} times "
+                "in its own list, so which to remove is ambiguous"
+            )
+        )
+    return state(matched=digest, index=positions[0])
+
+
+def _removed_citation_from(parsed: document.Graph, citation_id: str) -> set[tuple[str, str]]:
+    """The ``(from_kind, from)`` records this graph removes ``citation_id`` from."""
+    return {
+        (str(edit["from_kind"]), str(edit["from"]))
+        for edit in parsed.edits
+        if edit.get("field") == document.REMOVE_CITATION and str(edit["gramps_id"]) == citation_id
+    }
+
+
+def _citation_references(database: typing.Any, citation: typing.Any) -> tuple[str, ...]:
+    """A citation's own source, notes and media: public by Gramps ID, private withheld.
+
+    ⛔ Each fetch through ``_public``; a private media REFERENCE is withheld too.
+    They do not block a delete: the citation points at them, not they at it.
+    """
+    shown: list[str] = []
+    source_handle = citation.get_reference_handle()
+    if source_handle:
+        source = _public(database.get_source_from_handle(source_handle))
+        shown.append("source " + (str(source.get_gramps_id()) if source else WITHHELD_REFERENCE))
+    for handle in citation.get_note_list() or []:
+        note = _public(database.get_note_from_handle(handle))
+        shown.append("note " + (str(note.get_gramps_id()) if note else WITHHELD_REFERENCE))
+    for ref in citation.get_media_list() or []:
+        media = (
+            _public(database.get_media_from_handle(ref.ref)) if _public(ref) is not None else None
+        )
+        shown.append("media " + (str(media.get_gramps_id()) if media else WITHHELD_REFERENCE))
+    return tuple(shown)
+
+
+def _citation_delete_state(
+    database: typing.Any,
+    parsed: document.Graph,
+    edit: dict[str, typing.Any],
+    citation: typing.Any,
+    state: typing.Callable[..., document.EditState],
+    *,
+    bound: bool,
+) -> document.EditState:
+    """``delete_citation`` (PR 3): refused while anything cites it, net of this graph's removals.
+
+    ⭐ **Every occurrence counts**: a public Person, Event, Family or Place backlink
+    remains while its own list or any part (two levels deep included) holds the
+    handle, less one for this graph's removal from that record. A private record,
+    and any backlink of another class, always remains.
+
+    ⛔ **Holders are named only when every remaining occurrence is public on a
+    public record** (OQ-D), with ``CITATION_IN_A_PART`` appended when a named
+    holder's remaining occurrence is inside a part; otherwise the refusal is
+    ``_citation_still_in_use``'s, naming nothing (OQ-5's form).
+    """
+    gramps_id = str(edit["gramps_id"])
+    try:
+        referrers = _citation_referrers(database, citation)
+    except Exception:
+        return state(
+            problem=(
+                f"delete_citation on {gramps_id}: what cites it could not be read, so it is "
+                "not deleted"
+            )
+        )
+    removed = _removed_citation_from(parsed, gramps_id)
+    remaining: list[str] = []
+    private_remains = False
+    in_a_part = False
+    removals_first = False
+    for referrer in referrers:
+        if referrer.gramps_id is None:
+            private_remains = True
+            remaining.append("")
+            continue
+        own = referrer.own
+        if (referrer.kind, referrer.gramps_id) in removed and own > 0:
+            own -= 1
+            removals_first = True
+        if own + referrer.nested + referrer.nested_private > 0:
+            remaining.append(f"{referrer.gramps_id} ({referrer.kind})")
+            if referrer.nested_private:
+                private_remains = True
+            if referrer.nested:
+                in_a_part = True
+    if remaining:
+        if private_remains:
+            return state(problem=_citation_still_in_use(gramps_id))
+        return state(
+            problem=(
+                f"delete_citation on {gramps_id}: it is still cited by "
+                + ", ".join(remaining)
+                + "; remove it from those first"
+                + ("; " + CITATION_IN_A_PART if in_a_part else "")
+            )
+        )
+    digest = _digest(citation)
+    if bound and digest != edit[document.MATCHED]:
+        return state(
+            problem=(
+                f"delete_citation on {gramps_id}: the citation this proposal matched has changed"
+            )
+        )
+    return state(
+        matched=digest,
+        references=_citation_references(database, citation),
+        removals_first=removals_first,
+    )
+
+
 def _already_cited(
     parsed: document.Graph,
     found: list[document.Resolved],
@@ -1914,7 +2162,10 @@ def _already_sourced(
     its source, its own or the graph's by the writer's fallback, resolved found
     and public, so it is in ``gated`` (W2); a target resolved found, public and
     attach-purpose, so it is in ``gated`` too -- edit targets never are (W3); that
-    target holds a public citation of that same source (W4); only public
+    target holds a public citation of that same source that this proposal does
+    not remove from it (W4, G4 PR 3 Codex r1: a ``remove_citation`` of that
+    citation from that record, keyed by the citation's Gramps ID, ``from_kind``
+    and ``from``, the strings the writer looks up); only public
     citations are named, a private one neither named nor counted, and an
     unreadable list gives no entry (W5); and at most one entry per (citation,
     target), in ``attach_to``'s first-occurrence order (W6).
@@ -1933,6 +2184,14 @@ def _already_sourced(
     by_local = {node.local_id: node for node in found if node.found}
     fallback = parsed.source.get("id") if parsed.source else None
     entries: list[document.SourceAlreadyCited] = []
+    # ⭐ W4's netting: the writer removes these before the citations pass attaches
+    # the new citation, so the record no longer holds them by then. From the
+    # graph alone; no tree read.
+    removed = {
+        (str(edit["gramps_id"]), str(edit["from_kind"]), str(edit["from"]))
+        for edit in parsed.edits
+        if edit.get("field") == document.REMOVE_CITATION
+    }
     # ⭐ **Each target walked ONCE per call** (/code-review r1): target handle ->
     # {source handle -> its PUBLIC citation IDs, in the target's list order}.
     # ``None`` records a list that could not be read, so it gives no entry and
@@ -1990,6 +2249,9 @@ def _already_sourced(
                 index[target_handle] = cited_by(record)
             held_by_source = index[target_handle]
             through = held_by_source.get(source_handle, ()) if held_by_source else ()
+            through = tuple(
+                cited for cited in through if (cited, held.kind, held.gramps_id) not in removed
+            )
             if through:
                 entries.append(
                     document.SourceAlreadyCited(
