@@ -94,7 +94,14 @@ def test_an_agent_supplied_matched_is_refused_for_child_edits(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_edited_families_pass_the_privacy_check(tmp_path: Path) -> None:
+def test_edited_families_pass_the_privacy_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ⛔ ``_tools`` swaps the GLOBAL ``urlopen`` for the stand-in host, and only
+    # ``test_document_status.py``'s own autouse fixture puts it back. Borrowed
+    # here, it leaked into every later test (16 HTTP failures in the full run),
+    # so ``monkeypatch`` owns it first and restores it at teardown.
+    monkeypatch.setattr(mcp_server.urllib.request, "urlopen", mcp_server.urllib.request.urlopen)
     asked: list[Any] = []
 
     def visible(body: dict[str, Any]) -> dict[str, Any]:
