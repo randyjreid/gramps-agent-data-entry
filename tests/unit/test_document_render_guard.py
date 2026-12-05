@@ -1272,3 +1272,55 @@ def test_a_citation_value_carrying_a_guarded_character_never_reaches_the_dialog(
 def test_the_citation_matrix_control_a_clean_edit_renders() -> None:
     for edit in _CITATION_EXAMPLES.values():
         assert document.EDITING_HEADING in _link_render(edit)
+
+
+# M7 PR A: the family fields, a sibling matrix beside the citation one.
+
+_FAMILY_EXAMPLES: dict[str, dict[str, Any]] = dict(
+    add_parent=dict(
+        id="x1",
+        gramps_id="F7001",
+        field="add_parent",
+        person="I7002",
+        side="mother",
+        matched="d" * 64,
+    ),
+)
+
+_FAMILY_RENDERED_KEYS: dict[str, tuple[str, ...]] = dict(
+    add_parent=("gramps_id", "person", "side"),
+)
+"""The family keys whose value the dialog can print: the family's Gramps ID in its
+heading and line, the person's ID when the tree's display is not to hand, and the
+side."""
+
+
+def test_the_family_matrix_covers_every_declared_family_field() -> None:
+    assert set(_FAMILY_EXAMPLES) == set(document.FAMILY_FIELDS) == set(_FAMILY_RENDERED_KEYS)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "key", "description"),
+    [
+        (field_name, key, description)
+        for field_name, keys in sorted(_FAMILY_RENDERED_KEYS.items())
+        for key in keys
+        for description in sorted(GUARDED)
+    ],
+)
+def test_a_family_value_carrying_a_guarded_character_never_reaches_the_dialog(
+    field_name: str, key: str, description: str
+) -> None:
+    """Refused at the door by ``parse``, or by the render guard: never shown."""
+    edit = copy.deepcopy(_FAMILY_EXAMPLES[field_name])
+    edit[key] = _injected(edit[key], GUARDED[description])
+    try:
+        _link_render(edit)
+    except (document.GraphInvalid, render_guard.UnrenderableTextError):
+        return
+    raise AssertionError(f"{field_name}.{key} carrying {description} reached the dialog")
+
+
+def test_the_family_matrix_control_a_clean_edit_renders() -> None:
+    for edit in _FAMILY_EXAMPLES.values():
+        assert document.EDITING_HEADING in _link_render(edit)

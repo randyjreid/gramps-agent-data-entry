@@ -373,6 +373,17 @@ attached one, which the write did AFTER the removals and deletes.
 it was attached to, then undo the `delete_citation`, then each `remove_citation`, last entry first.
 A citation's source, notes and media are untouched by a delete, so nothing else needs putting back.
 
+A proposal made with `propose_family_edits` (adding a missing parent) records its edits the same
+way, one entry per family, in the order the proposal listed them. Its `edited_existing` holds the
+families and the people added to them.
+
+| `field` | What to do |
+| --- | --- |
+| `add_parent` | Open the family named by `restore.family`. Its `restore.side` (`father` or `mother`) should be the person `restore.person`: set that side back to empty. Then open that person: position `restore.index` (counting from 0) in their own family list, the families they are a parent in, should be that family; remove it there. If either is not so, the tree has changed since the write: stop, and do not guess. Measured on Gramps 6.0.8: both come back equal on every field except their change time. The children's relationships were not changed, so nothing else needs putting back |
+
+**Undo several `add_parent` entries last entry first**: a person added to two families holds both at
+the end of their list, and each recorded position is the one the list had at that step.
+
 ⚠️ **An event's citations, notes and place are untouched by a delete or a removal.** The dialog said
 they stay in the tree. A removed reference's own citations and notes are inside `restore.ref`, and
 come back with it. A removed child link's own citations and notes are inside `restore.ref` the same

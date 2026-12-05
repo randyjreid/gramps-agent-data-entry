@@ -97,6 +97,7 @@ def test_matched_fields_are_the_bound_ones() -> None:
         "child_relation",
         "remove_citation",
         "delete_citation",
+        "add_parent",
     } == document.MATCHED_FIELDS
 
 
