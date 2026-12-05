@@ -587,11 +587,11 @@ def edit_befores(dbstate, graph):
     out = []
     for edit in _edits_of(graph):
         local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
-        if field not in EDIT_FIELDS + _ALL_LINK_FIELDS:
+        if field not in EDIT_FIELDS + _LINK_PASS_FIELDS:
             raise StaleEdit(
                 f"edit {local!r} names the field {field!r}, which this writer does not apply"
             )
-        if field in _ALL_LINK_FIELDS:
+        if field in _LINK_PASS_FIELDS:
             out.append(_link_edit_before(database, edit, _edits_of(graph)))
             continue
         if field in EVENT_EDIT_FIELDS or field == PREPEND:
@@ -955,6 +955,9 @@ def _link_edit_before(database, edit, edits):
     * ``delete_event``: no reference remains, net of this graph's removals,
       recounted from the tree (always the generic refusal), and the event's
       digest is the one bound.
+
+    The child, citation and family edits (G4 PR 2, PR 3, M7 PR A) are handed
+    to their own functions, first.
     """
     local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
     where = f"edit {local!r} ({field} on {gramps_id})"
@@ -963,6 +966,8 @@ def _link_edit_before(database, edit, edits):
         return _child_edit_before(database, edit, entry, where)
     if field in CITATION_FIELDS:
         return _citation_edit_before(database, edit, edits, entry, where)
+    if field in FAMILY_FIELDS:
+        return _family_edit_before(database, edit, entry, where)
     if field == DELETE_EVENT:
         event = database.get_event_from_gramps_id(gramps_id)
         if event is None:
@@ -1275,6 +1280,160 @@ def _citation_nodes_not_contradicted_or_refuse(graph, edits):
                     f"citation {spec.get('id')!r} attaches {named} to {record[1]}, which the "
                     f"edit {local!r} removes it from. Nothing has been written."
                 )
+
+
+# ---------------------------------------------------------------------------
+# Family edits (plan M7 PR A): add an existing person as a family's missing
+# father or mother. ⛔ Every message is value-free, as above.
+# ---------------------------------------------------------------------------
+
+
+def _bound_empty_side(family, person, edit, where):
+    """The side an ``add_parent`` fills, re-checked against its binding, or raise ``StaleEdit``.
+
+    ⛔ **The whole family is bound** (its digest is ``matched``), and on top of it
+    the side must be empty, the person on neither side nor a child (any link,
+    private ones included, read for its target handle only), and the person's
+    own family list must not hold the family. The person's list is NOT bound:
+    the writer appends, so a reorder of their other families changes nothing
+    the edit claims (plan M7 item 3). One value-free text for every failure.
+    """
+    matched = edit.get("matched")
+    if not isinstance(matched, str) or not matched:
+        raise StaleEdit(
+            f"{where}: it carries no 'matched', so it is bound to nothing. Nothing was written."
+        )
+    side = edit.get("side")
+    if side not in ("father", "mother"):
+        raise StaleEdit(f"{where}: it names no side this writer sets. Nothing was written.")
+    handle = person.get_handle()
+    father, mother = family.get_father_handle(), family.get_mother_handle()
+    held = father if side == "father" else mother
+    if (
+        _digest(family) != matched
+        or held
+        or handle in (father, mother)
+        or any(ref.ref == handle for ref in family.get_child_ref_list())
+        or family.get_handle() in (person.get_family_handle_list() or [])
+    ):
+        raise StaleEdit(
+            f"{where}: the family this proposal matched has changed, or the person is "
+            "already in it. Nothing was written."
+        )
+    return side
+
+
+def _family_edit_before(database, edit, entry, where):
+    """``add_parent``'s before-value, every precondition re-checked. ⛔ Raises ``StaleEdit``.
+
+    The family and the person are there, and ``_bound_empty_side`` holds. The
+    before-value is the empty side: what is recorded about the person's list is
+    the index the write appends at, in the ``restore`` payload.
+    """
+    gramps_id = entry["gramps_id"]
+    family = database.get_family_from_gramps_id(gramps_id)
+    if family is None:
+        raise StaleEdit(
+            f"edit {entry['id']!r}: {gramps_id} is not in this tree. Nothing was written."
+        )
+    person = database.get_person_from_gramps_id(str(edit.get("person")))
+    if person is None:
+        raise StaleEdit(f"{where}: the person it names is not in this tree. Nothing was written.")
+    side = _bound_empty_side(family, person, edit, where)
+    entry["before"] = {"side": side, "held": None, "person": str(edit.get("person"))}
+    return entry
+
+
+def _apply_family_edits(database, trans, edits):
+    """The family step of the link pass (M7 PR A), after the citation removals, before deletes.
+
+    ⛔ **The family and the person change together or not at all** (the G4
+    ledger): per ``add_parent``, in graph order, the family is fetched, the
+    binding re-checked INSIDE the transaction (an earlier pass that changed this
+    family fails it, and the raise aborts the whole write), the side set with
+    ``set_<side>_handle``, then the family appended to the person's own family
+    list with ``add_family_handle`` (it appends: measured, step 0), and each is
+    committed once. ``parse`` allows one family edit per family; a person named
+    by two edits is fetched again, and the later fetch reads what the earlier
+    commit wrote.
+
+    The ``restore`` payload is ``{"family", "side", "person", "index"}``: to
+    undo, clear the side and pop ``index`` from the person's family list.
+
+    Returns ``(applied, edited families, edited people)``.
+    """
+    applied = []
+    families = []
+    people = []
+    for edit in (e for e in edits if e.get("field") == ADD_PARENT):
+        family_id, person_id = str(edit.get("gramps_id")), str(edit.get("person"))
+        where = f"edit {edit.get('id')!r} (add_parent on {family_id})"
+        family = database.get_family_from_gramps_id(family_id)
+        person = database.get_person_from_gramps_id(person_id)
+        side = _bound_empty_side(family, person, edit, where)
+        if side == "father":
+            family.set_father_handle(person.get_handle())
+        else:
+            family.set_mother_handle(person.get_handle())
+        person.add_family_handle(family.get_handle())
+        held = list(person.get_family_handle_list())
+        if held.count(family.get_handle()) != 1 or held[-1] != family.get_handle():
+            # ⛔ Inside the transaction, so this aborts it whole.
+            raise StaleEdit(f"{where}: Gramps did not append the family. Nothing was written.")
+        index = len(held) - 1
+        database.commit_family(family, trans)
+        database.commit_person(person, trans)
+        applied.append(
+            {
+                "id": edit.get("id"),
+                "gramps_id": family_id,
+                "field": ADD_PARENT,
+                "before": "",
+                "after": f"{side} {person_id}",
+                "restore": {"family": family_id, "side": side, "person": person_id, "index": index},
+            }
+        )
+        families.append(family_id)
+        people.append(person_id)
+    return applied, families, people
+
+
+def _family_edit_with_families_node(edit_id, node_id):
+    """``document.family_edit_with_families_node``'s twin, bound by test."""
+    return (
+        f"the family edit {edit_id!r} cannot share a proposal with a families node "
+        f"({node_id!r}); propose them separately"
+    )
+
+
+def _family_edits_without_families_or_refuse(graph, edits):
+    """⛔ ``parse``'s ``_check_family_edits``, the writer's line. Before ``DbTxn``.
+
+    Y4 (plan M7, OQ-9): a graph with a family edit may hold no ``families``
+    node, new or existing, because the families pass runs before the link pass
+    and the pre-flight bound the family as it was before the transaction. And
+    one family edit per family (``str(gramps_id)``, ``_existing``'s key), because
+    two would both pass the pre-flight against the same empty side. Refused again
+    here because the writer is reachable with a graph the package did not
+    validate (the delete-attachment precedent above).
+    """
+    family_edits = [edit for edit in edits if edit.get("field") in FAMILY_FIELDS]
+    if not family_edits:
+        return
+    seen = {}
+    for edit in family_edits:
+        family = str(edit.get("gramps_id"))
+        if family in seen:
+            raise ValueError(
+                f"the edits {seen[family]!r} and {edit.get('id')!r} both change the family "
+                f"{family}. Nothing has been written."
+            )
+        seen[family] = edit.get("id")
+    for spec in graph.get("families") or []:
+        raise ValueError(
+            _family_edit_with_families_node(str(family_edits[0].get("id")), str(spec.get("id")))
+            + ". Nothing has been written."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1650,18 +1809,21 @@ def _apply_link_edits(database, trans, edits):
     order, then its removals in DESCENDING index; then the child links (PR 2,
     ``_apply_child_edits``: per family, relations, then removals); then the
     citation removals (PR 3, ``_apply_citation_removals``: per holder, descending
-    index); then every delete, last, events before citations, so a delete runs
-    only after this graph's removals of its referrers. The event pass commits
-    each person it changes once; the child pass (``_apply_child_edits``) commits
-    each family once and each removed child once; the citation step commits each
-    holder once. A record may be fetched more than once, and a later pass's
-    fetch reads what an earlier pass committed.
+    index); then the family edits (M7 PR A, ``_apply_family_edits``: per edit,
+    in graph order); then every delete, last, events before citations, so a
+    delete runs only after this graph's removals of its referrers. The event
+    pass commits each person it changes once; the child pass
+    (``_apply_child_edits``) commits each family once and each removed child
+    once; the citation step commits each holder once; the family step commits
+    each edit's family and person once. A record may be fetched more than once,
+    and a later pass's fetch reads what an earlier pass committed.
 
     Undo is the journal's ``restore`` payloads in REVERSE apply order.
 
     Returns ``(applied, edited people, deleted events, edited families, citation
     holders edited by result key, deleted citations)``; a ``remove_child``'s
-    child is an edited person (the owner's ruling, PR 2).
+    child is an edited person (the owner's ruling, PR 2), and an
+    ``add_parent``'s family and person are an edited family and person.
     """
     from gramps.gen.lib import EventRef, EventType
 
@@ -1770,6 +1932,12 @@ def _apply_link_edits(database, trans, edits):
     if any(edit.get("field") == REMOVE_CITATION for edit in cited):
         more, citation_edited = _apply_citation_removals(database, trans, cited)
         applied.extend(more)
+    # ⭐ M7 PR A: family edits, after the citation removals and before every delete.
+    if any(edit.get("field") in FAMILY_FIELDS for edit in edits):
+        more, parented, parents = _apply_family_edits(database, trans, edits)
+        applied.extend(more)
+        families.extend(parented)
+        people.extend(parents)
     for edit in (e for e in links if e.get("field") == DELETE_EVENT):
         gramps_id = str(edit.get("gramps_id"))
         event = database.get_event_from_gramps_id(gramps_id)
@@ -2094,6 +2262,7 @@ def write(dbstate, graph):
         _deleted_events_not_attached_or_refuse(graph, edits)
         _removed_children_not_attached_or_refuse(graph, edits)
         _citation_nodes_not_contradicted_or_refuse(graph, edits)
+        _family_edits_without_families_or_refuse(graph, edits)
         if any(edit.get("field") == SHARE_EVENT for edit in edits):
             from gramps.gen.lib import EventType
 
@@ -2406,7 +2575,7 @@ def write(dbstate, graph):
             for edit in edits
             if edit.get("field") not in EVENT_EDIT_FIELDS
             and edit.get("field") != PREPEND
-            and edit.get("field") not in _ALL_LINK_FIELDS
+            and edit.get("field") not in _LINK_PASS_FIELDS
         ]
         if person_edits:
             applied, pending_names, edited_people = _apply_edits(
@@ -2424,7 +2593,7 @@ def write(dbstate, graph):
             applied = list(applied) + more
 
         # --- link edits (plan G4): after the field edits, before citations ---
-        if any(edit.get("field") in _ALL_LINK_FIELDS for edit in edits):
+        if any(edit.get("field") in _LINK_PASS_FIELDS for edit in edits):
             (
                 linked,
                 linked_people,

@@ -501,6 +501,18 @@ PERSON_SUFFIX = ":person"
 """The synthetic local id of the person an ``add_parent`` names: ``<edit id>:person``."""
 
 
+def family_edit_hidden(field_name: str, family_id: str) -> str:
+    """⛔ The generic refusal when a record the caller did NOT name decides a family edit.
+
+    PR 1 OQ-5's form (filed as #350 so it is not re-derived): it names nothing
+    and counts nothing. Used when the side ``add_parent`` fills holds a private
+    person, or the person is in the family only through a private child link.
+    A private record the caller DID name (the family, the person) is refused by
+    name, by ``Resolution.refusal`` (ruling 1).
+    """
+    return f"{field_name} on {family_id}: this edit involves a record you cannot see"
+
+
 def is_link_field(field_name: Any) -> bool:
     """⛔ True for a field of ``LINK_FIELDS``, ``CITATION_FIELDS`` or ``FAMILY_FIELDS``.
 
@@ -774,6 +786,26 @@ class EditState:
     family_index: int | None = None
     """For ``remove_child``: the family's position in the child's parent-family
     list, which the writer pops and the restore payload records."""
+
+    # ---- plan M7 PR A (M6 step 1): add_parent (additive; every other state leaves these)
+
+    gender: str = ""
+    """For ``add_parent``: the added person's recorded gender, ``female``,
+    ``male``, ``unknown`` or ``other`` (OQ-5: shown, never checked)."""
+
+    other_parent: str = ""
+    """For ``add_parent``: the family's OTHER side as the tree holds it:
+    ``father I..``, ``no father``, or ``a father marked private, not named here``
+    (and the same for ``mother``). ⛔ The owner's dialog only."""
+
+    children: tuple[str, ...] = ()
+    """For ``add_parent``: each PUBLIC child's link, in the family's order, as
+    ``I..  display: relationship to <side> <type>`` (OQ-6: shown, never changed).
+    ⛔ A private ``ChildRef`` or child is never named; see ``hidden_children``."""
+
+    hidden_children: bool = False
+    """For ``add_parent``: the family holds a child link the gate withholds.
+    ⛔ The owner's dialog only, never on an agent-facing wire."""
 
 
 @dataclass(frozen=True)
@@ -1053,7 +1085,8 @@ def link_targets(graph: Graph) -> tuple[Requested, ...]:
     The ``event`` of a share or removal, as ``<edit id>:event``; the ``child`` of a
     ``remove_child`` or ``child_relation`` (PR 2), as ``<edit id>:child``; the
     ``from`` record of a ``remove_citation`` (PR 3), of kind ``from_kind``, as
-    ``<edit id>:from``.
+    ``<edit id>:from``; the ``person`` of an ``add_parent`` (M7 PR A), as
+    ``<edit id>:person``.
 
     ⭐ **Resolved by the same lookup as every edit target**, so a private event or
     child the agent named is refused by name and a missing one reported missing
@@ -1071,6 +1104,8 @@ def link_targets(graph: Graph) -> tuple[Requested, ...]:
             out.append(
                 Requested(str(edit["id"]) + FROM_SUFFIX, str(edit["from"]), str(edit["from_kind"]))
             )
+        elif edit.get("field") == ADD_PARENT:
+            out.append(Requested(str(edit["id"]) + PERSON_SUFFIX, str(edit["person"]), "person"))
     return tuple(out)
 
 
@@ -1930,6 +1965,7 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
         known,
         dict(people=people, events=events, families=families, places=places, citations=citations),
     )
+    _check_family_edits(edits, known, families)
     _check_name_targets(citations, people, edits, kind_of)
 
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
@@ -2134,6 +2170,14 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 )
             if field_name == CHILD_RELATION:
                 _check_child_relation(where, edit)
+            # ⭐ M7 PR A: the person an ``add_parent`` adds, and the side.
+            if field_name == ADD_PARENT:
+                if not edit["person"]:
+                    raise GraphInvalid(f"{where} names no person: its 'person' is empty.")
+                if edit["side"] not in CHILD_SIDES:
+                    raise GraphInvalid(
+                        f"{where} names a side that is neither 'father' nor 'mother'."
+                    )
             if field_name in MATCHED_FIELDS and bound and not _DIGEST.fullmatch(edit[MATCHED]):
                 raise GraphInvalid(
                     f"{where}'s 'matched' is not a digest of 64 lowercase hex characters, "
@@ -2372,6 +2416,67 @@ def _check_removed_children_not_attached(
                     f"family {family.get('id')!r} names {named} and lists {child_id} as a "
                     f"child, which the edit {local!r} removes from it. Leave one of them out."
                 )
+
+
+def family_edit_with_families_node(edit_id: str, node_id: str) -> str:
+    """⛔ The Y4 refusal's text (plan M7, OQ-9). ``parse`` and the writer's twin both use it.
+
+    The writer cannot import this module, so its ``_family_edits_without_families_or_refuse``
+    carries a copy, bound by test.
+    """
+    return (
+        f"the family edit {edit_id!r} cannot share a proposal with a families node "
+        f"({node_id!r}); propose them separately"
+    )
+
+
+def _check_family_edits(
+    edits: Sequence[dict[str, Any]],
+    known: set[str],
+    families: Sequence[dict[str, Any]],
+) -> None:
+    """⛔ The refusals for family edits (plan M7 PR A), each naming the edit or node.
+
+    Runs after ``_check_edits``, so every family edit has its exact keys, all
+    strings, a non-empty ``person`` and a ``side`` of ``CHILD_SIDES``. Refused:
+
+    * a graph whose own local ids include ``<id>:person``;
+    * two family edits on one family (``str(gramps_id)``, the writer's key);
+    * **Y4: any ``families`` node, new or existing, beside a family edit** (OQ-9).
+      A ``families`` node is the only graph content the writer applies before
+      the link pass that changes a family or a member's lists (children at the
+      families pass, family events after it, both through a ``families`` node),
+      and the pre-flight binds the tree as it was before the transaction. So a
+      families node beside a family edit could change what the edit was bound
+      to, unseen by the binding and the dialog. PR 2's
+      ``_check_removed_children_not_attached`` is the precedent; this is wider
+      because PR B's merge cannot know its members at parse.
+
+    The writer's twin is ``_family_edits_without_families_or_refuse``.
+    """
+    seen: dict[str, str] = {}
+    first: str | None = None
+    for edit in edits:
+        if edit.get("field") not in FAMILY_FIELDS:
+            continue
+        local, family = str(edit.get("id")), str(edit.get("gramps_id"))
+        first = first if first is not None else local
+        synthetic = local + PERSON_SUFFIX
+        if synthetic in known:
+            raise GraphInvalid(
+                f"the local id {synthetic!r} is used in this graph, and it is the name "
+                f"the server gives the person the edit {local!r} names. Rename that id."
+            )
+        if family in seen:
+            raise GraphInvalid(
+                f"the edits {seen[family]!r} and {local!r} both change the family {family}. "
+                "One family edit per family."
+            )
+        seen[family] = local
+    if first is None:
+        return
+    for node in families:
+        raise GraphInvalid(family_edit_with_families_node(first, str(node.get("id"))) + ".")
 
 
 _NODE_GROUP_KINDS: tuple[tuple[str, str], ...] = (
@@ -2918,7 +3023,7 @@ def _link_lines(
     deleting: frozenset[str] = frozenset(),
     deleting_citations: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """One LINK or CITATION edit's lines in the dialog (plan G4). ⛔ Every field renders one.
+    """One LINK, CITATION or FAMILY edit's dialog lines (plan G4). ⛔ Every field renders one.
 
     ⭐ Everything after the first line is the TREE's, from ``EditState``: who is
     on the event, the slot, the reference's own citations and notes, and who is
@@ -3062,7 +3167,52 @@ def _link_lines(
                 )
             )
         return out
+    if field_name == ADD_PARENT:
+        return _add_parent_lines(edit, state, resolved, indent, deeper)
     raise GraphInvalid(f"internal: no dialog line for the link field {field_name!r}")
+
+
+def _add_parent_lines(
+    edit: dict[str, Any],
+    state: EditState | None,
+    resolved: dict[str, Resolved],
+    indent: str,
+    deeper: str,
+) -> list[str]:
+    """An ``add_parent``'s lines (plan M7 PR A), in the writer's order.
+
+    ⭐ **The writer's order**: the family's side is set, then the family is
+    appended to the person's own family list (``add_family_handle``), so the
+    second line says "at the end". Everything but the first line's side is the
+    TREE's, from ``EditState`` (read only when ``matched`` is set): the person's
+    recorded gender (OQ-5), the other side, and each child's relationship to
+    the side added, shown and unchanged (OQ-6). ⛔ A private child link is never
+    named, only said to exist.
+    """
+    side, family_id = str(edit.get("side")), str(edit.get("gramps_id"))
+    person_id = str(edit.get("person"))
+    node = resolved.get(str(edit.get("id")) + PERSON_SUFFIX)
+    person = f"{node.gramps_id}  {node.display}" if node is not None and node.found else person_id
+    read = state is not None and bool(state.matched)
+    gender = state.gender if read and state is not None else NOT_READ
+    other = state.other_parent if read and state is not None else NOT_READ
+    out = _wrap(
+        f"+ {side}: {person} (recorded gender: {gender})  joins family {family_id} ({other})",
+        indent,
+    )
+    out.extend(_wrap(f"and {family_id} is added at the end of {person_id}'s own families", deeper))
+    if not read or state is None:
+        out.extend(_wrap(f"the children's relationships to the {side}: {NOT_READ}", deeper))
+        return out
+    for child in state.children:
+        out.extend(_wrap(f"child {child} (unchanged)", deeper))
+    if state.hidden_children:
+        out.extend(
+            _wrap("also a child link marked private, not named here; it is unchanged", deeper)
+        )
+    if not state.children and not state.hidden_children:
+        out.extend(_wrap("this family has no children", deeper))
+    return out
 
 
 def _citing_record(edit: dict[str, Any], resolved: dict[str, Resolved]) -> str:
@@ -4113,6 +4263,12 @@ def _caller_edit_line(edit: dict[str, Any]) -> str:
         )
     if field_name == DELETE_CITATION:
         return "x DELETE this citation from the tree (refused if anything still cites it)"
+    # ⭐ Family edits (M7 PR A), from the graph alone: no record looked up.
+    if field_name == ADD_PARENT:
+        return (
+            f"+ {edit.get('side')}: person {edit.get('person')} (refused unless that side is "
+            "empty; the children's relationships are not changed)"
+        )
     if field_name == PREPEND:
         return "note text: adding at the top, the existing text kept below it:"
     if field_name == "date":

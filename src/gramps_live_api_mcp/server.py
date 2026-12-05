@@ -92,8 +92,8 @@ TOOL_NAMES = frozenset(
 """The whole surface, and the tests assert the server's own answer equals this.
 
 ⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
-then twenty, then twenty-one, then twenty-two, then twenty-three, and it is now
-twenty-four**, and the
+then twenty, then twenty-one, then twenty-two, then twenty-three, then
+twenty-four, and it is now twenty-five**, and the
 number was never the invariant.
 What criterion 1 is actually about survives the note flow's retirement
 unchanged: the surface is asserted against what the server exposes rather than against a comment.
@@ -194,6 +194,8 @@ children or change their relationship type), to change which records point at
 which.
 propose_citation_edits takes "edits" that remove a citation from a record or
 delete one, to merge a duplicate citation.
+propose_family_edits takes "edits" that add an existing person as a family's
+missing father or mother.
 """
 
 
@@ -740,11 +742,13 @@ class Tools:
         differs, because ``propose_document``'s has no room left to document
         ``edits``.
 
-        ⛔ **A link edit is refused, naming ``propose_links``** (plan G4), and a
-        citation edit, naming ``propose_citation_edits`` (PR 3).
+        ⛔ **A link edit is refused, naming ``propose_links``** (plan G4), a
+        citation edit, naming ``propose_citation_edits`` (PR 3), and a family
+        edit, naming ``propose_family_edits`` (M7 PR A).
         """
         _wrong_tool(graph, document.LINK_FIELDS, "propose_edit", "propose_links")
         _wrong_tool(graph, document.CITATION_FIELDS, "propose_edit", "propose_citation_edits")
+        _wrong_tool(graph, document.FAMILY_FIELDS, "propose_edit", "propose_family_edits")
         return self._propose(graph)
 
     def propose_links(self, graph: dict[str, object]) -> dict[str, object]:
@@ -753,11 +757,13 @@ class Tools:
         ⭐ **The same backend as ``propose_edit``** (plan G4): one parse, one
         resolution, one store, then ``approve_document``. Its own description,
         because ``propose_edit``'s had 62 characters left. ⛔ A field edit is
-        refused, naming ``propose_edit``, and a citation edit, naming
-        ``propose_citation_edits`` (PR 3).
+        refused, naming ``propose_edit``, a citation edit, naming
+        ``propose_citation_edits`` (PR 3), and a family edit, naming
+        ``propose_family_edits`` (M7 PR A).
         """
         _wrong_tool(graph, document.EDIT_FIELDS, "propose_links", "propose_edit")
         _wrong_tool(graph, document.CITATION_FIELDS, "propose_links", "propose_citation_edits")
+        _wrong_tool(graph, document.FAMILY_FIELDS, "propose_links", "propose_family_edits")
         return self._propose(graph)
 
     def propose_citation_edits(self, graph: dict[str, object]) -> dict[str, object]:
@@ -766,11 +772,13 @@ class Tools:
         ⭐ **The same backend as ``propose_links``** (plan G4 PR 3, OQ-A option C):
         one parse, one resolution, one store, then ``approve_document``. Its own
         description, because ``propose_links``' had 2 characters left. ⛔ A field
-        edit is refused, naming ``propose_edit``, and a link edit, naming
-        ``propose_links``.
+        edit is refused, naming ``propose_edit``; a link edit, naming
+        ``propose_links``; and a family edit, naming ``propose_family_edits``
+        (M7 PR A).
         """
         _wrong_tool(graph, document.EDIT_FIELDS, "propose_citation_edits", "propose_edit")
         _wrong_tool(graph, document.LINK_FIELDS, "propose_citation_edits", "propose_links")
+        _wrong_tool(graph, document.FAMILY_FIELDS, "propose_citation_edits", "propose_family_edits")
         return self._propose(graph)
 
     def propose_family_edits(self, graph: dict[str, object]) -> dict[str, object]:

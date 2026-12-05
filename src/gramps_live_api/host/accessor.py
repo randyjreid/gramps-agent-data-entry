@@ -741,7 +741,8 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
 
     - a lookup by Gramps ID of a record the graph names: a node with a
       ``gramps_id``, an edit's target, the event, child or record a link or
-      citation edit names, or a place edit's new place (``_by_gramps_id``);
+      citation edit names, the person a family edit names, or a place edit's
+      new place (``_by_gramps_id``);
     - ``find_backlink_handles`` on a record the graph names;
     - a lookup by handle of one of those backlinks, or of a record reached from
       a record already read by following a handle it holds (a reference, a
@@ -1518,6 +1519,11 @@ def _link_edit_state(
         if child is None:
             return state()
         return _child_link_state(database, edit, record, child, state, bound=bound)
+    if field_name == document.ADD_PARENT:
+        person = targets.get(local + document.PERSON_SUFFIX)
+        if person is None:
+            return state()
+        return _add_parent_state(database, edit, record, person, state, bound=bound)
     event = targets.get(local + document.LINKED_SUFFIX)
     if event is None:
         return state()
@@ -1739,6 +1745,133 @@ def _child_link_state(
             _relation_shown(ref.get_mother_relation()),
         ),
         references=_name_references(database, ref),
+    )
+
+
+_GENDERS: dict[int, str] = {0: "female", 1: "male", 2: "unknown", 3: "other"}
+"""Gramps 6.0.8's ``Person`` gender constants (``gen/lib/person.py``: ``FEMALE`` 0,
+``MALE`` 1, ``UNKNOWN`` 2, ``OTHER`` 3), measured by the M7 PR A step 0 probe in
+Gramps' own interpreter. Shown in the dialog only, never checked (OQ-5)."""
+
+
+def _gender_shown(person: typing.Any) -> str:
+    """A PUBLIC person's recorded gender by its VALUE, never the translated text."""
+    try:
+        value = person.get_gender()
+    except Exception:
+        return document.NOT_READ
+    if isinstance(value, bool) or not isinstance(value, int):
+        return document.NOT_READ
+    return _GENDERS.get(value, "a value this tool does not name")
+
+
+def _add_parent_state(
+    database: typing.Any,
+    edit: dict[str, typing.Any],
+    family: typing.Any,
+    person: typing.Any,
+    state: typing.Callable[..., document.EditState],
+    *,
+    bound: bool,
+) -> document.EditState:
+    """``add_parent`` (plan M7 PR A): the side is empty and the person is not in the family.
+
+    ``family`` and ``person`` are the GATED records the caller named, so a
+    private one never arrives here: it is refused by name first (ruling 1).
+
+    * bound: the family's digest must equal ``matched``, else the value-free
+      stale text, which names no member;
+    * the person on the OTHER side, or already on this side: refused by name;
+    * the side held by someone else: named when that person is public,
+      otherwise ``document.family_edit_hidden`` (PR 1 OQ-5's form);
+    * the person a child of the family: named through a PUBLIC child link,
+      otherwise (a private link only) the same generic text. ⛔ Every link is
+      read for its target handle only; nothing else of a private one is read;
+    * the person's own family list already holding the family: refused. That
+      list is not bound: the writer appends, so a reorder of the person's other
+      families changes nothing this edit claims (plan item 3).
+
+    Otherwise ``matched`` is the family's digest, and the dialog's facts are
+    read: the person's recorded gender (OQ-5), the other side, and each PUBLIC
+    child's relationship to the side added (OQ-6), a private link only flagged.
+    """
+    family_id, person_id = str(edit["gramps_id"]), str(edit["person"])
+    side = str(edit["side"])
+    other_side = "mother" if side == "father" else "father"
+    handle = person.get_handle()
+    father, mother = family.get_father_handle(), family.get_mother_handle()
+    held, other = (father, mother) if side == "father" else (mother, father)
+    digest = _digest(family)
+    if bound and digest != edit[document.MATCHED]:
+        return state(
+            problem=(
+                f"add_parent on {family_id}: the family this proposal matched has changed, "
+                "so its side may no longer be empty"
+            )
+        )
+    if other and other == handle:
+        return state(problem=f"add_parent on {family_id}: {person_id} is already its {other_side}")
+    if held:
+        if held == handle:
+            return state(problem=f"add_parent on {family_id}: {person_id} is already its {side}")
+        holder = _public(database.get_person_from_handle(held))
+        if holder is None:
+            return state(problem=document.family_edit_hidden(document.ADD_PARENT, family_id))
+        return state(
+            problem=(
+                f"add_parent on {family_id}: its {side} side is not empty, it holds "
+                f"{holder.get_gramps_id()}"
+            )
+        )
+    public_child = private_child = False
+    for ref in family.get_child_ref_list():
+        if ref.ref != handle:
+            continue
+        if _public(ref) is None:
+            private_child = True
+            continue
+        public_child = True
+    if public_child:
+        return state(problem=f"add_parent on {family_id}: {person_id} is a child in this family")
+    if private_child:
+        return state(problem=document.family_edit_hidden(document.ADD_PARENT, family_id))
+    if family.get_handle() in (person.get_family_handle_list() or []):
+        return state(
+            problem=(
+                f"add_parent on {family_id}: {person_id}'s own family list already holds "
+                f"{family_id}"
+            )
+        )
+    if other:
+        shown = _public(database.get_person_from_handle(other))
+        other_parent = (
+            f"{other_side} {shown.get_gramps_id()}"
+            if shown is not None
+            else f"a {other_side} marked private, not named here"
+        )
+    else:
+        other_parent = f"no {other_side}"
+    children: list[str] = []
+    hidden = False
+    for ref in family.get_child_ref_list():
+        if _public(ref) is None:
+            hidden = True
+            continue
+        child = _public(database.get_person_from_handle(ref.ref))
+        if child is None:
+            hidden = True
+            continue
+        relation = ref.get_father_relation() if side == "father" else ref.get_mother_relation()
+        children.append(
+            f"{child.get_gramps_id()}  {_display_of(database, 'person', child)}: "
+            f"relationship to {side} {_relation_shown(relation)}"
+        )
+    return state(
+        matched=digest,
+        gender=_gender_shown(person),
+        other_parent=other_parent,
+        children=tuple(children),
+        hidden_children=hidden,
     )
 
 
