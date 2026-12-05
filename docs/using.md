@@ -439,6 +439,23 @@ proposal. Each tool refuses the other's edits, so a name change and a move need 
   `deleted` lists the Gramps IDs from the undo record as they are, because the tree no longer holds
   them to check.
 
+`propose_links` also takes two edits of a family's children (`gramps_id` is the family):
+
+- `remove_child` (`child`: the person) removes the family's link to the child and the family from
+  the child's parent families, together or not at all. The person and the family both stay in the
+  tree; the dialog shows the link's father and mother relationship types, and the link's own
+  citations and notes, which go with it.
+- `child_relation` (`child`, `side`: `father` or `mother`, `was`, `now`) changes one side's
+  relationship type. `was` and `now` are what `read_record` shows: `""` for none, `Birth`,
+  `Adopted`, `Stepchild`, `Sponsored`, `Foster` or `Unknown`. A custom type is not one this tool
+  changes. A father and a mother edit on the same link both apply.
+- Both are bound to the one link the proposal saw. A link marked private is never matched, and is
+  answered exactly as no link at all; a family holding two links to the same child is refused: as
+  ambiguous when both are public, and without saying more when one is marked private. If the link
+  changed since, or was made private, nothing is written.
+- A proposal cannot list a child under a `families` node and remove that child from that family.
+- `document_status` reports the family under `edited`, and for a removal the child too.
+
 ## Why `check` refuses a locked tree
 
 > ⚠️ **Why `locked` stops us, when the lock itself forbids nothing.** Gramps' lock is **advisory**: a

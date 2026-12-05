@@ -75,6 +75,7 @@ from typing import Any
 import pytest
 
 from gramps_live_api.core import (
+    _child_ref_types,
     _event_slot_names,
     _name_types,
     _note_types,
@@ -222,6 +223,17 @@ def _event_slot_names_arguments() -> list[Any]:
     ]
 
 
+def _child_ref_types_arguments() -> list[Any]:
+    """``derive_child_ref_types.emit``'s arguments, from the committed table (G4 PR 2)."""
+    return [
+        list(_child_ref_types.SOURCE_DIGESTS),
+        _child_ref_types.GRAMPS_VERSION_TUPLE,
+        _child_ref_types.GRAMPS_PACKAGING_VERSION,
+        list(_child_ref_types.CHILD_REF_TYPES),
+        list(_child_ref_types.CHILD_REF_ALIASES),
+    ]
+
+
 PAIRS: tuple[Pair, ...] = (
     Pair(
         generator="derive_unrenderable.py",
@@ -269,6 +281,14 @@ PAIRS: tuple[Pair, ...] = (
         arguments=_event_slot_names_arguments,
         rows_argument=3,
         invented_row=("BADGER", "birth"),
+    ),
+    # ⛔ Appended at the END, for the reason the place-types pair is (G4 PR 2).
+    Pair(
+        generator="derive_child_ref_types.py",
+        committed="_child_ref_types.py",
+        arguments=_child_ref_types_arguments,
+        rows_argument=3,
+        invented_row=("BADGER", 4321, "An invented key"),
     ),
 )
 """Every derived pair. ``test_every_derivation_script_has_a_round_trip`` guards it."""

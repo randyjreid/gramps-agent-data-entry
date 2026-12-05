@@ -1154,15 +1154,31 @@ _LINK_EXAMPLES: dict[str, dict[str, Any]] = dict(
         id="x1", gramps_id="I7001", field="remove_event", event="E7001", matched="a" * 64
     ),
     delete_event=dict(id="x1", gramps_id="E7001", field="delete_event", matched="b" * 64),
+    remove_child=dict(
+        id="x1", gramps_id="F7001", field="remove_child", child="I7001", matched="c" * 64
+    ),
+    child_relation=dict(
+        id="x1",
+        gramps_id="F7001",
+        field="child_relation",
+        child="I7001",
+        side="father",
+        was="Birth",
+        now="Adopted",
+        matched="d" * 64,
+    ),
 )
 
 _LINK_RENDERED_KEYS: dict[str, tuple[str, ...]] = dict(
     share_event=("event", "role"),
     remove_event=("event",),
     delete_event=("gramps_id",),
+    remove_child=("gramps_id", "child"),
+    child_relation=("child", "side", "now"),
 )
 """The link keys whose value the dialog can print: the event's Gramps ID when the
-tree's display is not to hand, a share's role, and a delete's heading."""
+tree's display is not to hand, a share's role, and a delete's heading; and, for
+the child links (G4 PR 2), the family and child IDs, the side and the new type."""
 
 
 def _link_render(edit: dict[str, Any]) -> str:

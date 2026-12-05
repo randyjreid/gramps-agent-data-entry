@@ -18,7 +18,15 @@ from gramps_live_api.host import accessor, document
 from tests.fixtures.edits import Log
 from tests.fixtures.link_edits import LinkEvent, LinkEventRef, LinkPerson, LinkRecord, LinkTree
 from tests.unit.test_link_resolution import resolve, unbound
-from tests.unit.test_link_writer import ROLE_CORPUS, delete, remove, share, world
+from tests.unit.test_link_writer import (
+    ROLE_CORPUS,
+    delete,
+    relate,
+    remove,
+    share,
+    unchild,
+    world,
+)
 
 
 def dialog(tree: LinkTree, *edits: dict[str, Any]) -> str:
@@ -42,6 +50,8 @@ _LINE_OF = {
     "share_event": "+ event:",
     "remove_event": "- event:",
     "delete_event": "x DELETE this event from the tree",
+    "remove_child": "- child:",
+    "child_relation": "father relation: Birth -> Adopted",
 }
 
 
@@ -54,6 +64,8 @@ def test_every_declared_link_field_renders_a_line(field_name: str) -> None:
         "share_event": [share()],
         "remove_event": [remove(tree)],
         "delete_event": [remove(tree), delete(tree)],
+        "remove_child": [unchild(tree)],
+        "child_relation": [relate(tree)],
     }[field_name]
     assert _LINE_OF[field_name] in dialog(tree, *edits)
 

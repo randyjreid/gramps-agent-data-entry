@@ -22,6 +22,7 @@ from gramps_live_api.host import accessor, document
 from tests.fixtures.edits import DbState, Log, writer_module
 from tests.fixtures.link_edits import (
     FakeRoleType,
+    LinkChildRef,
     LinkEvent,
     LinkEventRef,
     LinkFamily,
@@ -37,7 +38,12 @@ WRITER = writer_module("a_writer_for_links")
 
 
 def world(log: Log, **extra: Any) -> LinkTree:
-    """Four events; I8001 holds birth, a census, a residence and death; I8002 holds none."""
+    """Four events; I8001 holds birth, a census, a residence and death; I8002 holds none.
+
+    ⭐ G4 PR 2 adds one family, F8001, whose one child is I8002 (Birth, Birth), so
+    every link field has a record to name here. It holds no event reference, so
+    no PR 1 event check sees it.
+    """
     events = [
         LinkEvent("H_E1", "E8001", kind="Census", log=log),
         LinkEvent("H_E2", "E8002", kind="Birth", log=log),
@@ -56,8 +62,9 @@ def world(log: Log, **extra: Any) -> LinkTree:
         death=3,
         log=log,
     )
-    second = LinkPerson("H_P2", "I8002", "Ashwen", log=log)
-    return LinkTree(*events, first, second, *extra.get("more", ()), log=log)
+    second = LinkPerson("H_P2", "I8002", "Ashwen", parent_families=("H_F1",), log=log)
+    family = LinkFamily("H_F1", "F8001", children=(LinkChildRef("H_P2", log=log),), log=log)
+    return LinkTree(*events, first, second, family, *extra.get("more", ()), log=log)
 
 
 def share(**fields: Any) -> dict[str, Any]:
@@ -85,6 +92,40 @@ def delete(tree: LinkTree, **fields: Any) -> dict[str, Any]:
     edit.update(fields)
     if "matched" not in fields:
         edit["matched"] = accessor._digest(tree.get_event_from_gramps_id(edit["gramps_id"]))
+    return edit
+
+
+def _bound_child_link(tree: LinkTree, edit: dict[str, Any]) -> str:
+    """The digest the server would bind: the family's ONE public ChildRef to the child."""
+    family = tree.get_family_from_gramps_id(edit["gramps_id"])
+    handle = tree.get_person_from_gramps_id(edit["child"]).handle
+    (ref,) = [r for r in family.child_ref_list if r.ref == handle and not r.private]
+    return accessor._digest(ref)
+
+
+def unchild(tree: LinkTree, **fields: Any) -> dict[str, Any]:
+    """A ``remove_child`` (G4 PR 2), bound the way the server binds it."""
+    edit: dict[str, Any] = dict(id="c1", gramps_id="F8001", field="remove_child", child="I8002")
+    edit.update(fields)
+    if "matched" not in fields:
+        edit["matched"] = _bound_child_link(tree, edit)
+    return edit
+
+
+def relate(tree: LinkTree, **fields: Any) -> dict[str, Any]:
+    """A ``child_relation`` (G4 PR 2), bound the way the server binds it."""
+    edit: dict[str, Any] = dict(
+        id="k1",
+        gramps_id="F8001",
+        field="child_relation",
+        child="I8002",
+        side="father",
+        was="Birth",
+        now="Adopted",
+    )
+    edit.update(fields)
+    if "matched" not in fields:
+        edit["matched"] = _bound_child_link(tree, edit)
     return edit
 
 
