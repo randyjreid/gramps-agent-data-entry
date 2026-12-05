@@ -951,7 +951,9 @@ def link_targets(graph: Graph) -> tuple[Requested, ...]:
     """The SECOND record each link edit names (plan G4), in graph order.
 
     The ``event`` of a share or removal, as ``<edit id>:event``; the ``child`` of a
-    ``remove_child`` or ``child_relation`` (PR 2), as ``<edit id>:child``.
+    ``remove_child`` or ``child_relation`` (PR 2), as ``<edit id>:child``; the
+    ``from`` record of a ``remove_citation`` (PR 3), of kind ``from_kind``, as
+    ``<edit id>:from``.
 
     ⭐ **Resolved by the same lookup as every edit target**, so a private event or
     child the agent named is refused by name and a missing one reported missing
@@ -965,6 +967,10 @@ def link_targets(graph: Graph) -> tuple[Requested, ...]:
             out.append(Requested(str(edit["id"]) + LINKED_SUFFIX, str(edit["event"]), "event"))
         elif edit.get("field") in (REMOVE_CHILD, CHILD_RELATION):
             out.append(Requested(str(edit["id"]) + CHILD_SUFFIX, str(edit["child"]), "person"))
+        elif edit.get("field") == REMOVE_CITATION:
+            out.append(
+                Requested(str(edit["id"]) + FROM_SUFFIX, str(edit["from"]), str(edit["from_kind"]))
+            )
     return tuple(out)
 
 
@@ -1819,6 +1825,11 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     _check_edits(edits, bound=bound)
     _check_links(edits, known, events)
     _check_removed_children_not_attached(edits, families, people)
+    _check_citation_edits(
+        edits,
+        known,
+        dict(people=people, events=events, families=families, places=places, citations=citations),
+    )
     _check_name_targets(citations, people, edits, kind_of)
 
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
@@ -1944,10 +1955,14 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 + ", ".join(repr(name) for name in EDIT_FIELDS)
                 + ", and, through propose_links: "
                 + ", ".join(repr(name) for name in LINK_FIELDS)
+                + ", and, through propose_citation_edits: "
+                + ", ".join(repr(name) for name in CITATION_FIELDS)
                 + "."
             )
-        allowed = set(EDIT_KEYS.get(field_name) or LINK_KEYS[field_name])
-        if field_name in LINK_FIELDS and field_name in MATCHED_FIELDS:
+        allowed = set(
+            EDIT_KEYS.get(field_name) or LINK_KEYS.get(field_name) or CITATION_KEYS[field_name]
+        )
+        if is_link_field(field_name) and field_name in MATCHED_FIELDS:
             if bound:
                 allowed.add(MATCHED)
             elif MATCHED in edit:
@@ -1993,7 +2008,7 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
         gramps_id = edit["gramps_id"]
         if not gramps_id:
             raise GraphInvalid(f"{where} names no record: its 'gramps_id' is empty.")
-        if field_name in LINK_FIELDS:
+        if is_link_field(field_name):
             # ⭐ The edits doctrine, and nothing more (plan G4): exact keys,
             # presence, every value a string. ⛔ **Rule W does not apply to
             # ``role``**: share accepts every string the create path accepts and
@@ -2002,6 +2017,16 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
                 raise GraphInvalid(f"{where} names no event: its 'event' is empty.")
             if "child" in allowed and not edit["child"]:
                 raise GraphInvalid(f"{where} names no child: its 'child' is empty.")
+            # ⭐ G4 PR 3: the record a ``remove_citation`` takes the citation off.
+            if "from" in allowed and not edit["from"]:
+                raise GraphInvalid(f"{where} names no record: its 'from' is empty.")
+            if "from_kind" in allowed and edit["from_kind"] not in CITATION_FROM_KINDS:
+                raise GraphInvalid(
+                    f"{where}'s 'from_kind' is not a kind of record this edit removes a "
+                    "citation from. It is one of: "
+                    + ", ".join(repr(kind) for kind in CITATION_FROM_KINDS)
+                    + "."
+                )
             if field_name == CHILD_RELATION:
                 _check_child_relation(where, edit)
             if field_name in MATCHED_FIELDS and bound and not _DIGEST.fullmatch(edit[MATCHED]):
@@ -2241,6 +2266,110 @@ def _check_removed_children_not_attached(
                 raise GraphInvalid(
                     f"family {family.get('id')!r} names {named} and lists {child_id} as a "
                     f"child, which the edit {local!r} removes from it. Leave one of them out."
+                )
+
+
+_NODE_GROUP_KINDS: tuple[tuple[str, str], ...] = (
+    ("people", "person"),
+    ("events", "event"),
+    ("families", "family"),
+    ("places", "place"),
+)
+"""The node groups a citation can be attached to that a ``remove_citation`` names."""
+
+
+def _check_citation_edits(
+    edits: Sequence[dict[str, Any]],
+    known: set[str],
+    nodes: dict[str, Sequence[dict[str, Any]]],
+) -> None:
+    """⛔ The refusals for citation edits (plan G4 PR 3), each naming the edit or node.
+
+    Runs after ``_check_edits``, so every citation edit has its exact keys, all
+    strings, and a ``from_kind`` of ``CITATION_FROM_KINDS``. Refused:
+
+    * a graph whose own local ids include ``<id>:from``;
+    * the same citation removed from the same record (``from_kind``, ``from``)
+      twice, and the same citation deleted twice;
+    * a ``remove_citation`` from an EVENT this graph ``delete_event``s. Unreachable
+      through the tools, since ``propose_citation_edits`` refuses ``delete_event``;
+      kept as a second line, because the deleted event's dialog line says its
+      citations "stay in the tree", and a removal inside the same graph would
+      make the two lines disagree if the routing were ever relaxed;
+    * a ``citations`` node whose ``gramps_id`` is a citation this graph deletes
+      (PR 1's events-node precedent): the citations pass would attach a citation
+      the link pass already removed from the tree;
+    * a ``citations`` node attaching citation X to a record this graph removes X
+      from: the dialog would show it both attached and removed.
+
+    ⭐ **The writer's own key** (G4 PR 1, Codex r2): ``_existing`` looks a node up
+    by ``str(gramps_id)`` when it is truthy, so a node's numeric ``gramps_id`` is
+    compared as its string. The writer's twin is
+    ``_citation_nodes_not_contradicted_or_refuse``.
+    """
+    removed: dict[tuple[str, str, str], str] = {}
+    deleted: dict[str, str] = {}
+    events_deleted = {
+        str(edit.get("gramps_id")): str(edit.get("id"))
+        for edit in edits
+        if edit.get("field") == DELETE_EVENT
+    }
+    for edit in edits:
+        field_name, local = edit.get("field"), str(edit.get("id"))
+        citation = str(edit.get("gramps_id"))
+        if field_name == REMOVE_CITATION:
+            synthetic = local + FROM_SUFFIX
+            if synthetic in known:
+                raise GraphInvalid(
+                    f"the local id {synthetic!r} is used in this graph, and it is the name "
+                    f"the server gives the record the edit {local!r} names. Rename that id."
+                )
+            key = (citation, str(edit["from_kind"]), str(edit["from"]))
+            if key in removed:
+                raise GraphInvalid(
+                    f"the edits {removed[key]!r} and {local!r} both remove {citation} from "
+                    f"{key[2]}. Remove it once."
+                )
+            removed[key] = local
+            if key[1] == "event" and key[2] in events_deleted:
+                raise GraphInvalid(
+                    f"the edit {local!r} removes {citation} from {key[2]}, which the edit "
+                    f"{events_deleted[key[2]]!r} deletes. Leave one of them out."
+                )
+        elif field_name == DELETE_CITATION:
+            if citation in deleted:
+                raise GraphInvalid(
+                    f"the edits {deleted[citation]!r} and {local!r} both delete {citation}. "
+                    "Delete it once."
+                )
+            deleted[citation] = local
+    if not removed and not deleted:
+        return
+    record_of: dict[str, tuple[str, str]] = {}
+    for group, kind in _NODE_GROUP_KINDS:
+        for node in nodes.get(group) or ():
+            named = node.get("gramps_id")
+            if named:
+                record_of[str(node.get("id"))] = (kind, str(named))
+    for node in nodes.get("citations") or ():
+        named = node.get("gramps_id")
+        if not named:
+            continue
+        if str(named) in deleted:
+            raise GraphInvalid(
+                f"citation {node.get('id')!r} names {named}, which the edit "
+                f"{deleted[str(named)]!r} deletes. A record being deleted cannot also be "
+                "attached; leave one of them out."
+            )
+        for target in node.get("attach_to") or []:
+            record = record_of.get(str(target))
+            if record is None:
+                continue
+            remover = removed.get((str(named), record[0], record[1]))
+            if remover is not None:
+                raise GraphInvalid(
+                    f"citation {node.get('id')!r} attaches {named} to {record[1]}, which the "
+                    f"edit {remover!r} removes it from. Leave one of them out."
                 )
 
 
@@ -2638,6 +2767,15 @@ EDITED_AND_DELETED_FOOTER = (
 """⛔ The footer when a proposal deletes an event (plan G4): the edited footer
 would say nothing is removed, so a delete gets its own sentence."""
 
+EDITED_AND_DELETED_CITATIONS_FOOTER = (
+    "The records under EDITING EXISTING are changed exactly as shown, and the events "
+    "and citations marked DELETE are removed from the tree; nothing else already in "
+    "your tree is modified."
+)
+"""⛔ The footer when a proposal deletes a citation (plan G4 PR 3): the event
+delete sentence, with "events" widened to "events and citations". Every other
+footer is byte-identical."""
+
 
 def share_role_shown(role: Any) -> str:
     """⛔ A shared event's role as the dialog shows it: stripped, ``Primary`` when empty.
@@ -2673,12 +2811,15 @@ def _link_lines(
     state: EditState | None,
     resolved: dict[str, Resolved],
     deleting: frozenset[str] = frozenset(),
+    deleting_citations: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """One LINK edit's lines in the dialog (plan G4). ⛔ Every link field renders one.
+    """One LINK or CITATION edit's lines in the dialog (plan G4). ⛔ Every field renders one.
 
     ⭐ Everything after the first line is the TREE's, from ``EditState``: who is
     on the event, the slot, the reference's own citations and notes, and who is
-    left on it. Never the graph's claim about the tree.
+    left on it. Never the graph's claim about the tree. ``deleting`` is the
+    events this graph deletes and ``deleting_citations`` the citations (PR 3),
+    each by Gramps ID, kept apart because an ID is unique only within a kind.
     """
     field_name = str(edit.get("field"))
     indent, deeper = "      ", "          "
@@ -2785,7 +2926,57 @@ def _link_lines(
             f"{before} -> {after}",
             indent,
         )
+    if field_name == REMOVE_CITATION:
+        # ⭐ PR 3. "directly": the record may still cite it inside a part (a
+        # name, an event reference), which this edit never touches.
+        out = _wrap(f"- no longer cited directly by: {_citing_record(edit, resolved)}", indent)
+        if str(edit.get("gramps_id")) in deleting_citations:
+            out.extend(_wrap("it is DELETED, as shown under it in this section", deeper))
+        else:
+            out.extend(
+                _wrap(
+                    "the citation stays in the tree; if nothing else cites it, find_orphans "
+                    "shows it",
+                    deeper,
+                )
+            )
+        return out
+    if field_name == DELETE_CITATION:
+        out = _wrap("x DELETE this citation from the tree", indent)
+        if state is not None and state.removals_first:
+            out.extend(
+                _wrap("nothing else cites it once the removals in this proposal are made", deeper)
+            )
+        else:
+            out.extend(_wrap("nothing else cites it", deeper))
+        if state is not None and state.references:
+            out.extend(_wrap("its " + _cited_line(state.references) + " stay in the tree", deeper))
+            out.extend(
+                _wrap(
+                    "find_orphans shows its source and notes if they are left unreferenced", deeper
+                )
+            )
+        return out
     raise GraphInvalid(f"internal: no dialog line for the link field {field_name!r}")
+
+
+def _citing_record(edit: dict[str, Any], resolved: dict[str, Resolved]) -> str:
+    """The record a ``remove_citation`` names, as the TREE shows it, else its kind and ID."""
+    kind = str(edit.get("from_kind"))
+    node = resolved.get(str(edit.get("id")) + FROM_SUFFIX)
+    if node is not None and node.found:
+        return f"{kind} {node.gramps_id}  {node.display}"
+    return f"{kind} {edit.get('from')}"
+
+
+def _cited_line(references: Sequence[str]) -> str:
+    """``source S1; notes N1, N2; media O1``: a deleted citation's own references."""
+    groups: list[str] = []
+    for kind, plural in (("source", "source"), ("note", "notes"), ("media", "media")):
+        ids = [ref.split(" ", 1)[1] for ref in references if ref.startswith(kind + " ")]
+        if ids:
+            groups.append((kind if len(ids) == 1 else plural) + " " + ", ".join(ids))
+    return "; ".join(groups)
 
 
 def _linked_child(edit: dict[str, Any], resolved: dict[str, Resolved]) -> str:
@@ -3095,6 +3286,12 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
         deleting = frozenset(
             str(edit.get("gramps_id")) for edit in graph.edits if edit.get("field") == DELETE_EVENT
         )
+        # ⭐ And the citations it deletes (PR 3), so a removal of one says so.
+        deleting_citations = frozenset(
+            str(edit.get("gramps_id"))
+            for edit in graph.edits
+            if edit.get("field") == DELETE_CITATION
+        )
         shared_ids = {
             gramps_id
             for _kind, gramps_id in order
@@ -3116,9 +3313,15 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             if EDIT_FIELDS.get(str(mine[0].get("field"))) == "event":
                 out.extend(_participant_lines(edit_states.get(str(mine[0].get("id")))))
             for edit in mine:
-                if edit.get("field") in LINK_FIELDS:
+                if is_link_field(edit.get("field")):
                     out.extend(
-                        _link_lines(edit, edit_states.get(str(edit.get("id"))), resolved, deleting)
+                        _link_lines(
+                            edit,
+                            edit_states.get(str(edit.get("id"))),
+                            resolved,
+                            deleting,
+                            deleting_citations,
+                        )
                     )
                     continue
                 out.extend(_edit_lines(edit, edit_states.get(str(edit.get("id"))), attached_to))
@@ -3404,7 +3607,10 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
             )
         )
         out.append("")
-    if any(edit.get("field") == DELETE_EVENT for edit in graph.edits):
+    if any(edit.get("field") == DELETE_CITATION for edit in graph.edits):
+        # ⛔ PR 3: a deleted citation is a removed record too.
+        out.extend(_wrap(EDITED_AND_DELETED_CITATIONS_FOOTER, ""))
+    elif any(edit.get("field") == DELETE_EVENT for edit in graph.edits):
         # ⛔ Plan G4: a delete removes a record, which the edited footer denies.
         out.extend(_wrap(EDITED_AND_DELETED_FOOTER, ""))
     elif graph.edits:
@@ -3726,6 +3932,14 @@ def _caller_edit_line(edit: dict[str, Any]) -> str:
             f"{child_relation_shown(str(edit.get('was')))} -> "
             f"{child_relation_shown(str(edit.get('now')))}"
         )
+    # ⭐ Citation edits (PR 3), from the graph alone: no record looked up.
+    if field_name == REMOVE_CITATION:
+        return (
+            f"- cited by {edit.get('from_kind')} {edit.get('from')} (that record's own "
+            "reference to this citation is removed)"
+        )
+    if field_name == DELETE_CITATION:
+        return "x DELETE this citation from the tree (refused if anything still cites it)"
     if field_name == PREPEND:
         return "note text: adding at the top, the existing text kept below it:"
     if field_name == "date":

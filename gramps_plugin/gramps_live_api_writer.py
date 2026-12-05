@@ -449,7 +449,7 @@ REMOVE_CITATION = "remove_citation"
 DELETE_CITATION = "delete_citation"
 CITATION_FIELDS = (REMOVE_CITATION, DELETE_CITATION)
 """The citation fields this writer applies (plan G4 PR 3). A copy of the package's
-``CITATION_FIELDS`` keys, bound by ``tests/unit/test_citation_writer.py``.
+``CITATION_FIELDS`` keys, bound by ``tests/unit/test_link_writer.py``.
 ``LINK_FIELDS`` above is unchanged: its own binding test asserts tuple equality."""
 
 _ALL_LINK_FIELDS = LINK_FIELDS + CITATION_FIELDS
@@ -576,11 +576,11 @@ def edit_befores(dbstate, graph):
     out = []
     for edit in _edits_of(graph):
         local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
-        if field not in EDIT_FIELDS + LINK_FIELDS:
+        if field not in EDIT_FIELDS + _ALL_LINK_FIELDS:
             raise StaleEdit(
                 f"edit {local!r} names the field {field!r}, which this writer does not apply"
             )
-        if field in LINK_FIELDS:
+        if field in _ALL_LINK_FIELDS:
             out.append(_link_edit_before(database, edit, _edits_of(graph)))
             continue
         if field in EVENT_EDIT_FIELDS or field == PREPEND:
@@ -950,6 +950,8 @@ def _link_edit_before(database, edit, edits):
     entry = {"id": local, "gramps_id": gramps_id, "field": field}
     if field in (REMOVE_CHILD, CHILD_RELATION):
         return _child_edit_before(database, edit, entry, where)
+    if field in CITATION_FIELDS:
+        return _citation_edit_before(database, edit, edits, entry, where)
     if field == DELETE_EVENT:
         event = database.get_event_from_gramps_id(gramps_id)
         if event is None:
@@ -990,6 +992,278 @@ def _link_edit_before(database, edit, edits):
         "death_ref_index": _slot_index(person, "death"),
     }
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Citation edits (plan G4 PR 3): take a citation off a record's OWN list, and
+# delete a citation nothing cites. ⛔ Every message is value-free, as above.
+# ---------------------------------------------------------------------------
+
+_CITING_CLASSES = {"Person": "person", "Event": "event", "Family": "family", "Place": "place"}
+"""The accessor's ``_CITING_CLASSES`` twin: the backlink classes counted part by part."""
+
+_HOLDER_BY_GRAMPS_ID = {
+    "person": "get_person_from_gramps_id",
+    "event": "get_event_from_gramps_id",
+    "family": "get_family_from_gramps_id",
+    "place": "get_place_from_gramps_id",
+}
+
+_HOLDER_BY_HANDLE = {
+    "person": "get_person_from_handle",
+    "event": "get_event_from_handle",
+    "family": "get_family_from_handle",
+    "place": "get_place_from_handle",
+}
+
+_HOLDER_COMMIT = {
+    "person": "commit_person",
+    "event": "commit_event",
+    "family": "commit_family",
+    "place": "commit_place",
+}
+
+_EDITED_KIND = {"person": "people", "event": "events", "family": "families", "place": "places"}
+"""A holder's kind, to the ``edited`` key the result reports it under."""
+
+
+def _citation_still_in_use(gramps_id):
+    """The accessor's ``_citation_still_in_use`` twin, bound by test. ⛔ Names no holder."""
+    return f"delete_citation on {gramps_id}: this citation is still in use and cannot be deleted"
+
+
+def _citations_in_parts(obj, handle):
+    """How often ``handle`` is in ``obj``'s parts, every level, private ones included.
+
+    ⛔ Walks ``get_citation_child_list`` itself, never ``get_all_citation_lists``,
+    which mutates the record's own list (measured, PR 3 probe).
+    """
+    held = 0
+    for part in obj.get_citation_child_list() or []:
+        held += sum(1 for cited in part.get_citation_list() or [] if cited == handle)
+        held += _citations_in_parts(part, handle)
+    return held
+
+
+def _citation_references_left(database, citation_handle, citation_gramps_id, edits):
+    """How many references to a citation remain after this graph's removals. ⛔ Ungated.
+
+    ⭐ For each Person, Event, Family or Place backlink: its own list plus every
+    part, recursively, private ones included, less one for this graph's
+    ``remove_citation`` from that record when its own list holds the citation.
+    Any other backlink (Media, Source, Citation, Repository, Note) counts one.
+    The only thing that leaves is a count.
+    """
+    removed = {
+        (str(edit.get("from_kind")), str(edit.get("from")))
+        for edit in edits
+        if edit.get("field") == REMOVE_CITATION and str(edit.get("gramps_id")) == citation_gramps_id
+    }
+    left = 0
+    seen = set()
+    for class_name, other in database.find_backlink_handles(citation_handle):
+        if (class_name, other) in seen:
+            continue
+        seen.add((class_name, other))
+        kind = _CITING_CLASSES.get(class_name)
+        if kind is None:
+            left += 1
+            continue
+        record = getattr(database, _HOLDER_BY_HANDLE[kind])(other)
+        own = sum(1 for cited in record.get_citation_list() or [] if cited == citation_handle)
+        if own and (kind, str(record.get_gramps_id())) in removed:
+            own -= 1
+        left += own + _citations_in_parts(record, citation_handle)
+    return left
+
+
+def _citation_edit_before(database, edit, edits, entry, where):
+    """One citation edit's before-value, every precondition re-checked. ⛔ Raises ``StaleEdit``.
+
+    * ``remove_citation``: the citation and the holder (by ``from_kind`` and
+      ``from``) are there, the citation's digest is the one bound, and the
+      holder's OWN list holds it exactly once;
+    * ``delete_citation``: no reference remains, net of this graph's removals,
+      recounted from the tree (always the generic refusal), and the digest is
+      the one bound.
+    """
+    gramps_id, field = entry["gramps_id"], entry["field"]
+    citation = database.get_citation_from_gramps_id(gramps_id)
+    if citation is None:
+        raise StaleEdit(
+            f"edit {entry['id']!r}: {gramps_id} is not in this tree. Nothing was written."
+        )
+    matched = edit.get("matched")
+    if not isinstance(matched, str) or not matched:
+        raise StaleEdit(
+            f"{where}: it carries no 'matched', so it is bound to nothing. Nothing was written."
+        )
+    handle = citation.get_handle()
+    if field == DELETE_CITATION:
+        if _citation_references_left(database, handle, gramps_id, edits) > 0:
+            raise StaleEdit(_citation_still_in_use(gramps_id) + ". Nothing was written.")
+        if _digest(citation) != matched:
+            raise StaleEdit(
+                f"{where}: the citation this proposal matched has changed. Nothing was written."
+            )
+        entry["before"] = {"citation": _state_of(citation)}
+        return entry
+    kind, from_id = str(edit.get("from_kind")), str(edit.get("from"))
+    getter = _HOLDER_BY_GRAMPS_ID.get(kind)
+    holder = getattr(database, getter)(from_id) if getter else None
+    if holder is None:
+        raise StaleEdit(f"{where}: the record it names is not in this tree. Nothing was written.")
+    index = _bound_citation_index(holder, handle, citation, matched, where)
+    entry["before"] = {"kind": kind, "from": from_id, "index": index, "citation": handle}
+    return entry
+
+
+def _bound_citation_index(holder, handle, citation, matched, where):
+    """The ONE own-list position a removal is bound to, or raise ``StaleEdit``."""
+    positions = [
+        index for index, cited in enumerate(holder.get_citation_list() or []) if cited == handle
+    ]
+    if len(positions) != 1 or _digest(citation) != matched:
+        raise StaleEdit(
+            f"{where}: the citation this proposal matched, or its one reference on that "
+            "record, has changed or is gone. Nothing was written."
+        )
+    return positions[0]
+
+
+def _apply_citation_removals(database, trans, links):
+    """The ``remove_citation`` step of the link pass (PR 3). Each holder committed once.
+
+    Per holder (first appearance), every removal from it is re-bound, then popped
+    by its recorded index in DESCENDING order, so an earlier pop never moves a
+    later one; ``set_citation_list`` and one ``commit_*``. Never
+    ``remove_citation_references``, which recurses into the record's parts and
+    removes only the first of two own occurrences (PR 3 probe).
+
+    Returns ``(applied, edited ids by result key)``.
+    """
+    applied = []
+    edited = {}
+    removals = [edit for edit in links if edit.get("field") == REMOVE_CITATION]
+    holders = dict.fromkeys(
+        (str(edit.get("from_kind")), str(edit.get("from"))) for edit in removals
+    )
+    for kind, from_id in holders:
+        holder = getattr(database, _HOLDER_BY_GRAMPS_ID[kind])(from_id)
+        mine = []
+        for edit in removals:
+            if (str(edit.get("from_kind")), str(edit.get("from"))) != (kind, from_id):
+                continue
+            citation_id = str(edit.get("gramps_id"))
+            citation = database.get_citation_from_gramps_id(citation_id)
+            where = f"edit {edit.get('id')!r} (remove_citation on {citation_id})"
+            index = _bound_citation_index(
+                holder, citation.get_handle(), citation, edit.get("matched"), where
+            )
+            mine.append((index, edit, citation_id, citation.get_handle()))
+        cited = list(holder.get_citation_list())
+        for index, edit, citation_id, handle in sorted(
+            mine, key=lambda item: item[0], reverse=True
+        ):
+            cited.pop(index)
+            applied.append(
+                {
+                    "id": edit.get("id"),
+                    "gramps_id": citation_id,
+                    "field": REMOVE_CITATION,
+                    "before": f"{kind} {from_id}",
+                    "after": "",
+                    "restore": {
+                        "kind": kind,
+                        "from": from_id,
+                        "index": index,
+                        "citation": handle,
+                        "citation_id": citation_id,
+                    },
+                }
+            )
+        holder.set_citation_list(cited)
+        getattr(database, _HOLDER_COMMIT[kind])(holder, trans)
+        edited.setdefault(_EDITED_KIND[kind], []).append(from_id)
+    return applied, edited
+
+
+def _apply_citation_deletes(database, trans, links):
+    """The ``delete_citation`` step (PR 3), after every removal and every event delete."""
+    applied = []
+    deleted = []
+    for edit in (e for e in links if e.get("field") == DELETE_CITATION):
+        gramps_id = str(edit.get("gramps_id"))
+        citation = database.get_citation_from_gramps_id(gramps_id)
+        state = _state_of(citation)
+        database.remove_citation(citation.get_handle(), trans)
+        applied.append(
+            {
+                "id": edit.get("id"),
+                "gramps_id": gramps_id,
+                "field": DELETE_CITATION,
+                "before": gramps_id,
+                "after": "",
+                "restore": {"citation": state},
+            }
+        )
+        deleted.append(gramps_id)
+    return applied, deleted
+
+
+def _citation_nodes_not_contradicted_or_refuse(graph, edits):
+    """⛔ ``parse``'s ``_check_citation_edits`` node rules, the writer's line. Before ``DbTxn``.
+
+    A ``citations`` node naming a citation this graph deletes (the citations pass
+    would attach a citation already gone: PR 1's events-node precedent), or
+    attaching citation X to a record this graph removes X from. Keyed the way
+    ``_existing`` looks nodes up, ``str(gramps_id)`` when truthy, and refused
+    again here because the writer is reachable with a graph the package did not
+    validate.
+    """
+    deleted = {
+        str(edit.get("gramps_id")): edit.get("id")
+        for edit in edits
+        if edit.get("field") == DELETE_CITATION
+    }
+    removed = {
+        (str(edit.get("gramps_id")), str(edit.get("from_kind")), str(edit.get("from"))): edit.get(
+            "id"
+        )
+        for edit in edits
+        if edit.get("field") == REMOVE_CITATION
+    }
+    if not deleted and not removed:
+        return
+    record_of = {}
+    for group, kind in (
+        ("people", "person"),
+        ("events", "event"),
+        ("families", "family"),
+        ("places", "place"),
+    ):
+        for spec in graph.get(group) or []:
+            if spec.get("gramps_id"):
+                record_of[str(spec.get("id"))] = (kind, str(spec.get("gramps_id")))
+    for spec in graph.get("citations") or []:
+        named = spec.get("gramps_id")
+        if not named:
+            continue
+        if str(named) in deleted:
+            raise ValueError(
+                f"citation {spec.get('id')!r} names {named}, which the edit "
+                f"{deleted[str(named)]!r} deletes. Nothing has been written."
+            )
+        for target in spec.get("attach_to") or []:
+            record = record_of.get(str(target))
+            if record is None:
+                continue
+            local = removed.get((str(named),) + record)
+            if local is not None:
+                raise ValueError(
+                    f"citation {spec.get('id')!r} attaches {named} to {record[1]}, which the "
+                    f"edit {local!r} removes it from. Nothing has been written."
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1363,17 +1637,20 @@ def _apply_link_edits(database, trans, edits):
 
     ⛔ **Fixed apply order**: per person (first appearance), its shares in graph
     order, then its removals in DESCENDING index; then the child links (PR 2,
-    ``_apply_child_edits``: per family, relations, then removals); then every
-    delete, last, so a delete runs only after this graph's removals of its
-    referrers. The event pass commits each person it changes once; the child pass
-    (``_apply_child_edits``) commits each family once and each removed child once.
-    A person may be fetched more than once, and a later pass's fetch reads what an
-    earlier pass committed.
+    ``_apply_child_edits``: per family, relations, then removals); then the
+    citation removals (PR 3, ``_apply_citation_removals``: per holder, descending
+    index); then every delete, last, events before citations, so a delete runs
+    only after this graph's removals of its referrers. The event pass commits
+    each person it changes once; the child pass (``_apply_child_edits``) commits
+    each family once and each removed child once; the citation step commits each
+    holder once. A record may be fetched more than once, and a later pass's
+    fetch reads what an earlier pass committed.
 
     Undo is the journal's ``restore`` payloads in REVERSE apply order.
 
-    Returns ``(applied, edited people, deleted events, edited families)``; a
-    ``remove_child``'s child is an edited person (the owner's ruling, PR 2).
+    Returns ``(applied, edited people, deleted events, edited families, citation
+    holders edited by result key, deleted citations)``; a ``remove_child``'s
+    child is an edited person (the owner's ruling, PR 2).
     """
     from gramps.gen.lib import EventRef, EventType
 
@@ -1476,6 +1753,12 @@ def _apply_link_edits(database, trans, edits):
         more, families, removed_kids = _apply_child_edits(database, trans, links)
         applied.extend(more)
         people.extend(removed_kids)
+    # ⭐ PR 3: citation removals, after the child links and before every delete.
+    cited = [edit for edit in edits if edit.get("field") in CITATION_FIELDS]
+    citation_edited = {}
+    if any(edit.get("field") == REMOVE_CITATION for edit in cited):
+        more, citation_edited = _apply_citation_removals(database, trans, cited)
+        applied.extend(more)
     for edit in (e for e in links if e.get("field") == DELETE_EVENT):
         gramps_id = str(edit.get("gramps_id"))
         event = database.get_event_from_gramps_id(gramps_id)
@@ -1492,7 +1775,12 @@ def _apply_link_edits(database, trans, edits):
             }
         )
         deleted.append(gramps_id)
-    return applied, people, deleted, families
+    # ⭐ PR 3: citation deletes, last of all, after the event deletes.
+    deleted_citations = []
+    if any(edit.get("field") == DELETE_CITATION for edit in cited):
+        more, deleted_citations = _apply_citation_deletes(database, trans, cited)
+        applied.extend(more)
+    return applied, people, deleted, families, citation_edited, deleted_citations
 
 
 def _name_types_or_refuse(graph, name_type_class):
@@ -1794,6 +2082,7 @@ def write(dbstate, graph):
         edit_befores(dbstate, graph)
         _deleted_events_not_attached_or_refuse(graph, edits)
         _removed_children_not_attached_or_refuse(graph, edits)
+        _citation_nodes_not_contradicted_or_refuse(graph, edits)
         if any(edit.get("field") == SHARE_EVENT for edit in edits):
             from gramps.gen.lib import EventType
 
@@ -1809,6 +2098,8 @@ def write(dbstate, graph):
     edited_notes = []
     deleted_events = []
     edited_families = []
+    edited_places = []
+    deleted_citations = []
 
     with DbTxn(("Document: " + str(title))[:80], database) as trans:
         # --- the source ------------------------------------------------------
@@ -2104,7 +2395,7 @@ def write(dbstate, graph):
             for edit in edits
             if edit.get("field") not in EVENT_EDIT_FIELDS
             and edit.get("field") != PREPEND
-            and edit.get("field") not in LINK_FIELDS
+            and edit.get("field") not in _ALL_LINK_FIELDS
         ]
         if person_edits:
             applied, pending_names, edited_people = _apply_edits(
@@ -2122,12 +2413,29 @@ def write(dbstate, graph):
             applied = list(applied) + more
 
         # --- link edits (plan G4): after the field edits, before citations ---
-        if any(edit.get("field") in LINK_FIELDS for edit in edits):
-            linked, linked_people, deleted_events, edited_families = _apply_link_edits(
-                database, trans, edits
-            )
+        if any(edit.get("field") in _ALL_LINK_FIELDS for edit in edits):
+            (
+                linked,
+                linked_people,
+                deleted_events,
+                edited_families,
+                citation_edited,
+                deleted_citations,
+            ) = _apply_link_edits(database, trans, edits)
             applied = list(applied) + linked
-            edited_people = list(dict.fromkeys(list(edited_people) + linked_people))
+            edited_people = list(
+                dict.fromkeys(
+                    list(edited_people) + linked_people + citation_edited.get("people", [])
+                )
+            )
+            # ⭐ PR 3: a citation removal's holder is an edited record of its kind.
+            edited_events = list(
+                dict.fromkeys(list(edited_events) + citation_edited.get("events", []))
+            )
+            edited_families = list(
+                dict.fromkeys(list(edited_families) + citation_edited.get("families", []))
+            )
+            edited_places = list(citation_edited.get("places", []))
 
         # --- citations, attached to whatever they support --------------------
         for spec in graph.get("citations") or []:
@@ -2217,13 +2525,20 @@ def write(dbstate, graph):
                 ("events", edited_events),
                 ("notes", edited_notes),
                 ("families", edited_families),
+                ("places", edited_places),
             )
             if ids
         }
         result["edits"] = applied
-        # ⭐ Only when an event was deleted (plan G4, BR-3's rule).
-        if deleted_events:
-            result["deleted"] = {"events": list(deleted_events)}
+        # ⭐ Only when an event or a citation was deleted (plan G4, BR-3's rule),
+        # and only the kinds deleted.
+        deleted = {
+            kind: list(ids)
+            for kind, ids in (("events", deleted_events), ("citations", deleted_citations))
+            if ids
+        }
+        if deleted:
+            result["deleted"] = deleted
     return result
 
 
