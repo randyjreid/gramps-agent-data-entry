@@ -442,13 +442,22 @@ class LinkRecord:
 class LinkTree:
     """People, events, families and their references, keyed; every mutation logged."""
 
-    def __init__(self, *records: Any, log: Log = QUIET, backlinks_fail: bool = False) -> None:
+    def __init__(
+        self,
+        *records: Any,
+        log: Log = QUIET,
+        backlinks_fail: bool = False,
+        extra_backlinks: dict[str, list[tuple[str, str]]] | None = None,
+    ) -> None:
         self.people = {r.handle: r for r in records if isinstance(r, LinkPerson)}
         self.events = {r.handle: r for r in records if isinstance(r, LinkEvent)}
         self.families = {r.handle: r for r in records if isinstance(r, LinkFamily)}
         self.others = {r.handle: r for r in records if isinstance(r, LinkRecord)}
         self.log = log
         self.backlinks_fail = backlinks_fail
+        self.extra_backlinks = dict(extra_backlinks or {})
+        """Backlinks of another class, by event handle: a Note whose text links to the
+        event is one (G4 PR 1 probe on Gramps 6.0.8, /code-review r1)."""
 
     def get_person_from_gramps_id(self, gramps_id: str) -> Any:
         return next((p for p in self.people.values() if p.gramps_id == gramps_id), None)
@@ -490,7 +499,7 @@ class LinkTree:
             for family in self.families.values()
             if any(ref.ref == handle for ref in family.event_ref_list)
         ]
-        return found
+        return found + list(self.extra_backlinks.get(handle, []))
 
     def commit_person(self, person: LinkPerson, _trans: Any) -> None:
         self.log("tree", "commit_person", person.gramps_id)

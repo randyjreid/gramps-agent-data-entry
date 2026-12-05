@@ -1316,6 +1316,52 @@ def _slot_index(person: typing.Any, slot: str) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else -1
 
 
+def _created_vital_slot(event_type: typing.Any) -> str:
+    """The slot a NEW event of this ``type`` fills, by the writer's ``_event_type`` key.
+
+    ⛔ A copy of the writer's rule, bound by test: ``type.strip().upper()`` with
+    spaces as underscores is Gramps' attribute name, and only ``BIRTH`` and
+    ``DEATH`` are slots; anything else is another type or a custom one.
+    """
+    key = str(event_type or "").strip().upper().replace(" ", "_")
+    return {"BIRTH": "birth", "DEATH": "death"}.get(key, "")
+
+
+def _slot_filled_earlier(
+    parsed: document.Graph,
+    edit: dict[str, typing.Any],
+    targets: dict[str, typing.Any],
+    slot: str,
+) -> bool:
+    """Whether the writer fills this share's slot before the share is applied.
+
+    ⭐ **The writer's order**, read from ``write()``: the events loop (each new
+    event fills an empty slot of each person it names), then the link pass
+    (per person, shares in graph order, then removals). A removal never frees
+    a slot ahead of a share, so only these two can take it first.
+    """
+    person = str(edit["gramps_id"])
+    attached = {
+        str(node.get("id")): str(node["gramps_id"])
+        for node in parsed.people
+        if node.get("gramps_id")
+    }
+    for event in parsed.events:
+        if event.get("gramps_id") or _created_vital_slot(event.get("type")) != slot:
+            continue
+        if any(attached.get(str(local)) == person for local in event.get("people") or []):
+            return True
+    for earlier in parsed.edits:
+        if earlier is edit:
+            break
+        if earlier.get("field") != document.SHARE_EVENT or str(earlier["gramps_id"]) != person:
+            continue
+        shared = targets.get(str(earlier["id"]) + document.LINKED_SUFFIX)
+        if shared is not None and _vital_slot(shared) == slot:
+            return True
+    return False
+
+
 class _Referrer(typing.NamedTuple):
     """One record that points at an event, as far as privacy lets it be read.
 
@@ -1354,6 +1400,11 @@ def _event_referrers(database: typing.Any, event: typing.Any) -> list[_Referrer]
             record = _public(database.get_family_from_handle(other))
             what = "family"
         else:
+            # ⛔ **Any other backlink is a reference that remains** (G4 PR 1,
+            # /code-review r1): measured on Gramps 6.0.8, a Note whose text
+            # links to the event is one. Nothing of it is read; it refuses a
+            # delete generically and is never named (OQ-5).
+            out.append(_Referrer("other", None, "", (), 0))
             continue
         if record is None:
             out.append(_Referrer(what, None, "", (), 0))
@@ -1458,6 +1509,11 @@ def _link_edit_state(
         # without reading that reference, which may be private.
         if slot and 0 <= _slot_index(record, slot) < held:
             slot = ""
+        # ⛔ **And in the writer's order** (G4 PR 1, /code-review r1): a new
+        # event of the graph, written before the link pass, or an earlier share
+        # to this person, fills the slot first.
+        if slot and _slot_filled_earlier(parsed, edit, targets, slot):
+            slot = ""
         return state(
             role=document.share_role_shown(edit["role"]),
             slot=slot,
@@ -1532,6 +1588,9 @@ def _left_on_event(
     shown: list[str] = []
     hidden = False
     for referrer in _event_referrers(database, event):
+        if referrer.kind == "other":
+            # A note's link is not a participant, private or otherwise.
+            continue
         if referrer.gramps_id is None:
             hidden = True
             continue

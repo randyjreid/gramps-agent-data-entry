@@ -571,3 +571,100 @@ def test_codex_r2_the_writer_twin_refuses_exactly_what_existing_would_look_up(
         except ValueError:
             pass
         assert refuses == (looked_up == [deleted]), (node_id, deleted, looked_up)
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding 1: the dialog's slot claim IS the writer's
+# ---------------------------------------------------------------------------
+
+
+def _claims_and_writes(
+    monkeypatch: pytest.MonkeyPatch, graph: dict[str, Any], extra: Any = None
+) -> tuple[list[str], list[str]]:
+    log = Log()
+    tree = world(log)
+    if extra is not None:
+        extra(tree, log)
+    accessor.forget()
+    accessor.bind(DbState(tree))
+    try:
+        resolution = accessor.resolve_nodes(graph)
+    finally:
+        accessor.forget()
+    claims = [s.slot for s in resolution.edits if s.field == "share_event"]
+    result = write(monkeypatch, log, tree, graph)
+    writes = [e["restore"]["slot"] for e in result["edits"] if e["field"] == "share_event"]
+    return claims, writes
+
+
+def test_r3_f1_two_birth_shares_the_dialog_and_the_writer_agree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def birth(tree: LinkTree, log: Log) -> None:
+        tree.events["H_E5"] = LinkEvent("H_E5", "E8005", kind="Birth", log=log)
+
+    graph = dict(edits=[share(event="E8002"), share(id="s2", event="E8005")])
+    assert _claims_and_writes(monkeypatch, graph, birth) == (["birth", ""], ["birth", ""])
+
+
+def test_r3_f1_a_created_birth_then_a_share_the_dialog_and_the_writer_agree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8002")],
+        events=[dict(id="e", type="Birth", people=["p"])],
+        edits=[share(event="E8002")],
+    )
+    assert _claims_and_writes(monkeypatch, graph) == ([""], [""])
+
+
+@pytest.mark.parametrize(
+    ("spelling", "slot"),
+    [
+        ("Birth", "birth"),
+        (" birth ", "birth"),
+        ("BIRTH", "birth"),
+        ("Death", "death"),
+        ("Birth record", ""),
+        ("Census", ""),
+    ],
+)
+def test_r3_f1_the_created_type_rule_is_the_writers(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, slot: str
+) -> None:
+    """⛔ The binding: the accessor's copy of ``_event_type``'s slot rule, against the writer."""
+    log = Log()
+    tree = world(log)
+    write(
+        monkeypatch,
+        log,
+        tree,
+        dict(
+            people=[dict(id="p", gramps_id="I8002")],
+            events=[dict(id="e", type=spelling, people=["p"])],
+        ),
+    )
+    person = tree.people["H_P2"]
+    written = (
+        "birth"
+        if person.birth_ref_index != -1
+        else ("death" if person.death_ref_index != -1 else "")
+    )
+    assert accessor._created_vital_slot(spelling) == written == slot
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding 2: the writer's recount counts every other backlink
+# ---------------------------------------------------------------------------
+
+
+def test_r3_f2_a_note_backlink_refuses_the_delete_in_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = Log()
+    tree = world(log)
+    graph = dict(edits=[remove(tree), delete(tree)])
+    tree.extra_backlinks["H_E1"] = [("Note", "H_N7")]
+    message = _refused_before_txn(monkeypatch, log, tree, graph)
+    assert message.startswith(accessor._still_in_use("E8001"))
+    assert "H_N7" not in message

@@ -221,3 +221,12 @@ def test_g4_2_a_removal_from_an_event_the_graph_deletes_says_it_is_deleted() -> 
     text = flat(dialog(tree, remove(tree), delete(tree)))
     assert "nobody will be on this event: it is DELETED" in text
     assert "NOT deleted" not in text
+
+
+def test_r3_f2_a_note_link_does_not_read_as_a_private_participant() -> None:
+    """A note's link is not on the event: the removal line says nobody is left."""
+    tree = world(Log())
+    tree.extra_backlinks["H_E1"] = [("Note", "H_N7")]
+    text = flat(dialog(tree, remove(tree)))
+    assert "nobody will be on this event" in text
+    assert "a record marked private" not in text

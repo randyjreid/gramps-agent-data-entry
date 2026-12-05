@@ -429,9 +429,10 @@ proposal. Each tool refuses the other's edits, so a name change and a move need 
 - A removal is bound to the exact reference the proposal saw: its role, its privacy, its own
   citations and notes. If any of that changed since, nothing is written. A delete is bound to the
   whole event the same way.
-- A delete is refused while any person or family still refers to the event, after the removals in
-  the same proposal. The people and families are named when they are all public; if any of them, or
-  any reference, is private, the refusal says only that the event is still in use.
+- A delete is refused while anything still refers to the event, after the removals in the same
+  proposal: a person, a family, or a note whose text links to it. The people and families are named
+  when they are all public and nothing else refers to it; otherwise the refusal says only that the
+  event is still in use.
 - An event's own citations, notes and place are never deleted with it; the dialog lists them, and
   `find_orphans` shows any that nothing else uses afterwards.
 - `document_status` reports `edited` for the people changed and `deleted` for the events deleted.

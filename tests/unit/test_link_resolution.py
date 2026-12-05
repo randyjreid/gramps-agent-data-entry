@@ -309,3 +309,84 @@ def test_resolve_refuses_a_hidden_referrer_without_naming_it(tmp_path: Path) -> 
     text = repr(answer)
     assert "I8003" not in text and "Hidden" not in text
     assert [row["id"] for row in answer["unappliable"]] == ["d1"]
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding 1: a share's slot claim, in the writer's order
+# ---------------------------------------------------------------------------
+
+
+def resolve_graph(tree: LinkTree, graph: dict[str, Any]) -> document.Resolution:
+    accessor.forget()
+    accessor.bind(FakeDbState(db=tree))
+    try:
+        return accessor.resolve_nodes(graph)
+    finally:
+        accessor.forget()
+
+
+def test_r3_f1_a_second_birth_share_to_one_person_claims_no_slot() -> None:
+    tree = world(Log())
+    tree.events["H_E5"] = LinkEvent("H_E5", "E8005", kind="Birth")
+    resolution = resolve(tree, share(event="E8002"), share(id="s2", event="E8005"))
+    assert [resolution.edit_states()[k].slot for k in ("s1", "s2")] == ["birth", ""]
+
+
+def test_r3_f1_a_share_after_a_created_birth_claims_no_slot() -> None:
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8002")],
+        events=[dict(id="e", type=" birth ", people=["p"])],
+        edits=[share(event="E8002")],
+    )
+    assert resolve_graph(world(Log()), graph).edit_states()["s1"].slot == ""
+
+
+def test_r3_f1_a_death_share_beside_a_created_birth_still_claims_death() -> None:
+    """The control: a created event takes only ITS slot."""
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8002")],
+        events=[dict(id="e", type="Birth", people=["p"])],
+        edits=[share(event="E8004")],
+    )
+    assert resolve_graph(world(Log()), graph).edit_states()["s1"].slot == "death"
+
+
+def test_r3_f1_a_created_birth_for_someone_else_leaves_the_slot() -> None:
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8001")],
+        events=[dict(id="e", type="Birth", people=["p"])],
+        edits=[share(event="E8002")],
+    )
+    assert resolve_graph(world(Log()), graph).edit_states()["s1"].slot == "birth"
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding 2: any other backlink refuses a delete, generically
+# ---------------------------------------------------------------------------
+
+
+def note_linked(tree: LinkTree, handle: str = "H_E1") -> LinkTree:
+    """A Note whose text links to the event: a backlink of class Note (probed on 6.0.8)."""
+    tree.extra_backlinks[handle] = [("Note", "H_N7")]
+    return tree
+
+
+def test_r3_f2_a_note_backlink_refuses_a_delete_generically() -> None:
+    tree = note_linked(world(Log()))
+    tree.events["H_E9"] = LinkEvent("H_E9", "E8009")
+    tree.extra_backlinks["H_E9"] = [("Note", "H_N7")]
+    message = str(resolve(tree, unbound(delete(tree, gramps_id="E8009"))).refusal())
+    assert accessor._still_in_use("E8009") in message
+    assert "H_N7" not in message and "N8" not in message
+
+
+def test_r3_f2_the_d7_shape_with_a_note_link_is_refused() -> None:
+    tree = note_linked(world(Log()))
+    message = str(resolve(tree, unbound(remove(tree)), unbound(delete(tree))).refusal())
+    assert accessor._still_in_use("E8001") in message and "I8001" not in message
+
+
+def test_r3_f2_a_note_link_is_not_a_participant_left_on_the_event() -> None:
+    tree = note_linked(world(Log()))
+    shown = state(resolve(tree, unbound(remove(tree))), "r1")
+    assert shown.left_on_event == () and not shown.left_hidden

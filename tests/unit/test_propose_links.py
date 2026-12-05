@@ -204,3 +204,17 @@ def test_the_getting_started_prompt_names_propose_links() -> None:
 def test_the_status_description_names_deleted() -> None:
     assert "deleted when events were deleted" in mcp_server.DOCUMENT_STATUS_DESCRIPTION
     assert len(mcp_server.DOCUMENT_STATUS_DESCRIPTION) <= mcp_server.DESCRIPTION_BUDGET
+
+
+@pytest.mark.parametrize("tool", ["propose_edit", "propose_links"])
+@pytest.mark.parametrize("field_value", [["date"], {"a": 1}])
+def test_r3_f3_a_non_string_field_is_refused_by_parse_not_a_type_error(
+    tmp_path: Path, tool: str, field_value: Any
+) -> None:
+    """``main``'s refusal, restored for both tools: the readable ``GraphInvalid``."""
+    environ, tree, _ = _environment(tmp_path)
+    tools = mcp_server.Tools(environ, session="sess0001")
+    with pytest.raises(document.GraphInvalid) as refused:
+        getattr(tools, tool)(dict(edits=[dict(id="e1", gramps_id="I8001", field=field_value)]))
+    assert "which is not one an edit can change" in str(refused.value)
+    assert _stored(tree) == []

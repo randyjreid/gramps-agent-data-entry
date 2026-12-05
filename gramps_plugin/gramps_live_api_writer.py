@@ -896,6 +896,10 @@ def _references_left(database, event_handle, event_gramps_id, edits):
             if str(person.get_gramps_id()) in removed:
                 held -= 1
             left += max(held, 0)
+        else:
+            # ⛔ Any other backlink remains (G4 PR 1, /code-review r1): a Note
+            # whose text links to the event is one, measured on Gramps 6.0.8.
+            left += 1
     return left
 
 

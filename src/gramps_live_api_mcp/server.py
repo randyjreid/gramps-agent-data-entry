@@ -550,8 +550,9 @@ The graph is the propose_document graph plus "edits", a list. Each edit has
  remove_event: "gramps_id" = the PERSON, "event". Removes that person's one
    reference to the event. The event stays in the tree, even with nobody left
    on it.
- delete_event: "gramps_id" = the EVENT. Refused while any person or family
-   still refers to it: remove those references first, in the same proposal.
+ delete_event: "gramps_id" = the EVENT. Refused while anything still refers
+   to it (a person, a family, a note's link): remove a person's reference
+   first, in the same proposal.
    Its citations, notes and place stay in the tree.
 
 To MOVE an event from one person to another: share_event to the new person and
@@ -578,7 +579,7 @@ def _wrong_tool(graph: Any, fields: Mapping[str, str], tool: str, other: str) ->
     named = [
         str(edit.get("field"))
         for edit in graph.get("edits") or []
-        if isinstance(edit, dict) and edit.get("field") in fields
+        if isinstance(edit, dict) and isinstance(edit.get("field"), str) and edit["field"] in fields
     ]
     if named:
         raise ToolRefusal(
@@ -858,7 +859,12 @@ class Tools:
         ⛔ **IDs pass the privacy check or are not returned.** Written and
         unchanged ids go through the host's ``/visible``, on the SAME tree the
         journal names; with no host, a different tree, or any failure, they
-        are ``None``. There is no path that returns an unchecked id.
+        are ``None``.
+
+        ⛔ **One exception, by the owner's ruling (OQ-6, 4 Dec 2026):
+        ``deleted``** lists the journal's IDs UNCHECKED, whatever ``/visible``
+        answers, because the tree no longer holds a deleted event to check. A
+        deleted event was public when deleted; every other ID is checked.
         """
         if not outcomes.valid(proposal_id):
             raise proposals.ProposalNotFound(
