@@ -481,3 +481,69 @@ def test_a_graph_without_child_links_makes_no_family_call(
     result = write(monkeypatch, log, tree, share())
     assert not [call for call in mutations(log) if "family" in call[1]]
     assert "families" not in result["edited"]
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding A: a second link to the same child, any privacy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("make", ["unchild", "relate"])
+@pytest.mark.parametrize("second", ["private", "public, another type"])
+def test_a_second_link_refuses_in_pre_flight(
+    monkeypatch: pytest.MonkeyPatch, make: str, second: str
+) -> None:
+    """Exactly one link to the child, any privacy: else refused, generic, nothing written.
+
+    ⭐ The public case is one the writer allowed until now: its digest matches
+    only the bound link, so the digest check alone let it through.
+    """
+    log = Log()
+    tree = kin(log)
+    edit = unchild(tree) if make == "unchild" else relate(tree)
+    tree.families["H_F1"].child_ref_list.append(
+        LinkChildRef("H_P2", "custom:Wardship", "Foster", private=second == "private", log=log)
+    )
+    before = snapshot(tree)
+    with pytest.raises(WRITER.StaleEdit) as refused:
+        write(monkeypatch, log, tree, edit)
+    assert "the link to this child cannot be changed by this tool" in str(refused.value)
+    assert "Wardship" not in str(refused.value) and "Foster" not in str(refused.value)
+    assert snapshot(tree) == before and mutations(log) == []
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding B: a families node listing a child the graph removes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("named", ["F8001", 8001])
+def test_the_writer_refuses_a_listed_removed_child_before_the_transaction(
+    monkeypatch: pytest.MonkeyPatch, named: Any
+) -> None:
+    """The writer's twin of parse's check, keyed as ``_existing`` keys: ``str(gramps_id)``."""
+    log = Log()
+    tree = kin(log)
+    if named == 8001:
+        tree.families["H_F1"].gramps_id = "8001"
+    edit = unchild(tree, gramps_id=str(named))
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8002")],
+        families=[dict(id="f", gramps_id=named, children=["p"])],
+        edits=[edit],
+    )
+    install_link_gramps(monkeypatch, log)
+    before = snapshot(tree)
+    log.calls.clear()
+    with pytest.raises(ValueError, match="removes from it"):
+        WRITER.write(DbState(tree), graph)
+    assert snapshot(tree) == before and mutations(log) == []
+
+
+def test_the_writer_twin_lets_a_node_listing_another_child_through() -> None:
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8003")],
+        families=[dict(id="f", gramps_id="F8001", children=["p"])],
+    )
+    edit = dict(id="c1", gramps_id="F8001", field="remove_child", child="I8002")
+    WRITER._removed_children_not_attached_or_refuse(graph, [edit])

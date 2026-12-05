@@ -193,3 +193,35 @@ def test_g4_7_a_removal_refused_in_pre_flight_leaves_both_and_discards_the_backu
     assert dialog.wrote == [] and discarded and _journals(tree) == []
     assert [r.ref for r in database.families["H_F1"].child_ref_list] == ["H_P3", "H_P2", "H_P4"]
     _no_values(read, host)
+
+
+@pytest.mark.parametrize("make", ["unchild", "relate"])
+def test_a_hidden_second_link_added_during_the_dialog_is_refused_after_it(
+    plugin: ModuleType,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    tree: Path,  # noqa: F811
+    make: str,
+) -> None:
+    """/code-review r1 finding A at the writer: STALE, nothing written, backup discarded.
+
+    ⛔ The private link's type and citation reach neither the stored refusal nor the log.
+    """
+    log = Log()
+    database = kin(log)
+    edit = unchild(database) if make == "unchild" else relate(database)
+
+    def hand_edit() -> None:
+        database.families["H_F1"].child_ref_list.append(
+            LinkChildRef("H_P2", "custom:Wardship", "Foster", private=True, citations=("H_C9",))
+        )
+
+    dialog, discarded, host = _approve(
+        plugin, monkeypatch, tree, database, dict(edits=[edit]), log, during_dialog=hand_edit
+    )
+    read = _status(tree)
+    assert read["state"] == "refused" and read["reason"] == outcomes.STALE
+    assert "cannot be changed by this tool" in str(read["detail"])
+    assert "H_C9" not in str(read["detail"])
+    assert dialog.wrote == [] and discarded and _journals(tree) == []
+    assert database.people["H_P2"].parent_family_list == ["H_F2", "H_F1"]
+    _no_values(read, host)

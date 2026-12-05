@@ -226,3 +226,37 @@ def test_a_child_edit_cannot_be_cited() -> None:
         edits=[unchild()],
     )
     assert "c1" in refused(body)
+
+
+# ---------------------------------------------------------------------------
+# /code-review r1 finding B: a families node listing a child this graph removes
+# ---------------------------------------------------------------------------
+
+
+def listing(family: Any = "F8001", person: Any = "I8002", **edit: Any) -> dict[str, Any]:
+    """A graph whose families node names ``family`` and lists ``person``, plus one edit."""
+    return dict(
+        people=[dict(id="p", gramps_id=person)],
+        families=[dict(id="f", gramps_id=family, children=["p"])],
+        edits=[(relate if edit.pop("relation", False) else unchild)(**edit)],
+    )
+
+
+@pytest.mark.parametrize(("family", "named"), [("F8001", "F8001"), (8001, "8001")])
+def test_a_families_node_listing_a_removed_child_is_refused(family: Any, named: str) -> None:
+    """The writer's key, ``str(gramps_id)`` when truthy: a numeric node ID is its string."""
+    message = refused(listing(family, gramps_id=named))
+    assert "'f'" in message and "'c1'" in message and "removes from it" in message
+
+
+def test_a_families_node_listing_another_child_is_allowed() -> None:
+    document.parse(listing(person="I8003"))
+
+
+def test_a_families_node_naming_another_family_is_allowed() -> None:
+    document.parse(listing(family="F8002"))
+
+
+def test_a_child_relation_beside_a_node_listing_that_child_is_accepted() -> None:
+    """The child stays a child: nothing the dialog says is false (the check's docstring)."""
+    document.parse(listing(relation=True))

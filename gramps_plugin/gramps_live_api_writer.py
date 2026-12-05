@@ -1050,6 +1050,15 @@ def _bound_child_index(refs, child_handle, edit, where):
             f"{where}: the child link this proposal matched has changed or is gone. "
             "Nothing was written."
         )
+    # ⛔ **Exactly one link to the child, any privacy** (/code-review r1, finding A):
+    # a second one -- private, or public with a different type -- would be left
+    # behind by a removal while the child stops listing the family, and Gramps'
+    # Check and Repair keeps only the FIRST of two. The accessor refuses the same
+    # case; this message names nothing of the other link.
+    if sum(1 for ref in refs if ref.ref == child_handle) != 1:
+        raise StaleEdit(
+            f"{where}: the link to this child cannot be changed by this tool. Nothing was written."
+        )
     return hits[0]
 
 
@@ -1263,6 +1272,41 @@ def _deleted_events_not_attached_or_refuse(graph, edits):
             )
 
 
+def _removed_children_not_attached_or_refuse(graph, edits):
+    """⛔ ``parse``'s ``_check_removed_children_not_attached``, the writer's line. Before ``DbTxn``.
+
+    G4 PR 2, /code-review r1 finding B: a ``families`` node naming a family and
+    listing a child that a ``remove_child`` in this graph removes from it. Keyed
+    the way ``_existing`` looks nodes up, ``str(gramps_id)`` when truthy, and
+    refused again here because the writer is reachable with a graph the package
+    did not validate (the delete-attachment precedent above).
+    """
+    removed = {
+        (str(edit.get("gramps_id")), str(edit.get("child"))): edit.get("id")
+        for edit in edits
+        if edit.get("field") == REMOVE_CHILD
+    }
+    if not removed:
+        return
+    person_ids = {
+        str(spec.get("id")): str(spec.get("gramps_id"))
+        for spec in graph.get("people") or []
+        if spec.get("gramps_id")
+    }
+    for spec in graph.get("families") or []:
+        named = spec.get("gramps_id")
+        if not named:
+            continue
+        for child in spec.get("children") or []:
+            child_id = person_ids.get(str(child))
+            if child_id is not None and (str(named), child_id) in removed:
+                raise ValueError(
+                    f"family {spec.get('id')!r} names {named} and lists {child_id} as a child, "
+                    f"which the edit {removed[(str(named), child_id)]!r} removes from it. "
+                    "Nothing has been written."
+                )
+
+
 VITAL_SLOT_NAMES = (("BIRTH", "birth"), ("DEATH", "death"), ("_DEFAULT", "birth"))
 """The ``EventType`` names that fill a birth or death slot: a copy of the package's
 frozen ``_event_slot_names`` table, bound by ``tests/unit/test_link_writer.py``,
@@ -1311,7 +1355,10 @@ def _apply_link_edits(database, trans, edits):
     order, then its removals in DESCENDING index; then the child links (PR 2,
     ``_apply_child_edits``: per family, relations, then removals); then every
     delete, last, so a delete runs only after this graph's removals of its
-    referrers. Each person is fetched once and committed once.
+    referrers. Within the event pass each person is fetched once and committed
+    once, and within the child pass (``_apply_child_edits``) each family and each
+    removed child is; a person in both passes is fetched again after the first
+    pass committed it, and reads what that pass wrote.
 
     Undo is the journal's ``restore`` payloads in REVERSE apply order.
 
@@ -1736,6 +1783,7 @@ def write(dbstate, graph):
         _name_types_or_refuse(graph, NameType)
         edit_befores(dbstate, graph)
         _deleted_events_not_attached_or_refuse(graph, edits)
+        _removed_children_not_attached_or_refuse(graph, edits)
         if any(edit.get("field") == SHARE_EVENT for edit in edits):
             from gramps.gen.lib import EventType
 

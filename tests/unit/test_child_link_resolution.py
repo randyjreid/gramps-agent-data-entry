@@ -110,15 +110,59 @@ def test_two_public_links_to_one_child_are_ambiguous(field_name: str) -> None:
     assert "matches 2 child links for I8002" in str(resolve(tree, edit).refusal())
 
 
+def hidden_second_link(tree: LinkTree) -> None:
+    """F8001 gains a PRIVATE second link to I8002, with a custom type and a citation."""
+    tree.families["H_F1"].child_ref_list.append(
+        LinkChildRef("H_P2", "custom:Wardship", "Foster", private=True, citations=("H_C9",))
+    )
+
+
 @pytest.mark.parametrize("field_name", FIELDS)
-def test_a_private_second_link_is_not_a_candidate(field_name: str) -> None:
-    """One public and one private link to the child: the public one is THE match."""
+def test_a_hidden_second_link_refuses_generically(field_name: str) -> None:
+    """/code-review r1 finding A: one public and one private link to the child is refused.
+
+    Replaces ``test_a_private_second_link_is_not_a_candidate``, which pinned the
+    defect (the public link matched and the edit went through). ⛔ The text names
+    nothing of the other link: no ID, no count, no type, no citation.
+    """
+    tree = kin(Log())
+    edit = unbound(edit_for(field_name, tree))
+    hidden_second_link(tree)
+    resolution = resolve(tree, edit)
+    assert state(resolution, edit["id"]).problem == (
+        f"{field_name} on F8001: the link to I8002 cannot be changed by this tool"
+    )
+    refusal = str(resolution.refusal())
+    for withheld in ("Wardship", "Foster", "H_C9", "private", "child links", "ambiguous"):
+        assert withheld not in refusal, withheld
+
+
+@pytest.mark.parametrize("field_name", FIELDS)
+def test_bound_a_hidden_second_link_added_after_binding_is_refused(field_name: str) -> None:
     tree = kin(Log())
     edit = edit_for(field_name, tree)
-    tree.families["H_F1"].child_ref_list.append(LinkChildRef("H_P2", "Foster", private=True))
-    resolution = resolve(tree, unbound(edit))
-    assert resolution.refusal() is None
-    assert state(resolution, edit["id"]).matched == edit["matched"]
+    hidden_second_link(tree)
+    refusal = str(resolve(tree, edit, bound=True).refusal())
+    assert "the link to I8002 cannot be changed by this tool" in refusal
+    assert "Wardship" not in refusal and "H_C9" not in refusal
+
+
+@pytest.mark.parametrize("field_name", FIELDS)
+def test_two_public_links_keep_the_ambiguous_text(field_name: str) -> None:
+    """The owner's ruling: two texts. Two PUBLIC links stay "ambiguous", counting them."""
+    tree = kin(Log())
+    edit = unbound(edit_for(field_name, tree))
+    tree.families["H_F1"].child_ref_list.append(LinkChildRef("H_P2", "Foster"))
+    refusal = str(resolve(tree, edit).refusal())
+    assert "matches 2 child links for I8002" in refusal
+    assert "cannot be changed by this tool" not in refusal
+
+
+def test_a_second_link_to_ANOTHER_child_changes_nothing() -> None:
+    tree = kin(Log())
+    edit = unbound(unchild(tree))
+    tree.families["H_F1"].child_ref_list.append(LinkChildRef("H_P3", private=True))
+    assert resolve(tree, edit).refusal() is None
 
 
 @pytest.mark.parametrize("field_name", FIELDS)
@@ -244,6 +288,21 @@ def test_resolve_never_carries_a_private_link(tmp_path: Path, field_name: str) -
     text = repr(answer)
     assert "Wardship" not in text and "H_C9" not in text and "Hidden" not in text
     assert [row["id"] for row in answer["unappliable"]] == [edit["id"]]
+
+
+@pytest.mark.parametrize("field_name", FIELDS)
+def test_resolve_never_carries_a_hidden_second_link(tmp_path: Path, field_name: str) -> None:
+    """/code-review r1 finding A, on the agent's wire: unappliable, nothing of the link."""
+    tree = kin(Log())
+    edit = unbound(edit_for(field_name, tree))
+    hidden_second_link(tree)
+    with running_host(tmp_path, FakeDbState(db=tree)) as (host, loop):
+        status, answer = _post_resolve(host, loop, dict(edits=[edit]))
+    assert status == 200
+    text = repr(answer)
+    assert "Wardship" not in text and "H_C9" not in text and "Foster" not in text
+    assert [row["id"] for row in answer["unappliable"]] == [edit["id"]]
+    assert answer["matched"] == []
 
 
 def test_accessor_digest_is_the_writers_for_a_child_ref() -> None:

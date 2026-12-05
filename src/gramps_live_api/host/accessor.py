@@ -1615,7 +1615,10 @@ def _child_link_state(
     * none: ``matches no child link`` -- the SAME text whether there is no link
       or only a private one (the C2 private-name precedent);
     * more than one: ambiguous (r1 finding 3), for both fields;
-    * bound: matched by digest among the public candidates, else stale.
+    * bound: matched by digest among the public candidates, else stale;
+    * exactly one public, but more than one link to the child counting private
+      ones: ``document.child_link_unchangeable``, which names nothing of the
+      other link (/code-review r1 finding A), unbound and bound alike.
 
     ``remove_child`` also needs the family exactly once in the child's
     parent-family list (the writer pops it there). ``child_relation`` refuses a
@@ -1626,12 +1629,19 @@ def _child_link_state(
     handle = child.get_handle()
     candidates: list[tuple[int, typing.Any]] = []
     index = -1
+    total = 0
     for ref in family.get_child_ref_list():
         index += 1
+        # ⛔ **Every link to the child is COUNTED, private ones included** (G4 PR 2,
+        # /code-review r1 finding A): a private one is read for its target handle
+        # only, the way ``_event_referrers`` counts private references, and
+        # nothing else of it is read, returned or logged.
+        if ref.ref != handle:
+            continue
+        total += 1
         if _public(ref) is None:
             continue
-        if ref.ref == handle:
-            candidates.append((index, ref))
+        candidates.append((index, ref))
     if bound:
         candidates = [pair for pair in candidates if _digest(pair[1]) == edit[document.MATCHED]]
         if len(candidates) != 1:
@@ -1650,6 +1660,14 @@ def _child_link_state(
                 f"{child_id}, so which one is meant is ambiguous"
             )
         )
+    if total > 1:
+        # ⛔ One public link and another the gate withholds (finding A): removing
+        # the public one would leave the family pointing at the child while the
+        # child no longer lists it, and Gramps' Check and Repair keeps only the
+        # FIRST of two links. Refused for both fields, naming nothing of the
+        # other link: no ID, no count (OQ-5's form). The writer's
+        # ``_bound_child_index`` refuses the same case before the transaction.
+        return state(problem=document.child_link_unchangeable(field_name, family_id, child_id))
     index, ref = candidates[0]
     if field_name == document.CHILD_RELATION:
         side = str(edit["side"])

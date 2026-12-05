@@ -450,8 +450,10 @@ proposal. Each tool refuses the other's edits, so a name change and a move need 
   `Adopted`, `Stepchild`, `Sponsored`, `Foster` or `Unknown`. A custom type is not one this tool
   changes. A father and a mother edit on the same link both apply.
 - Both are bound to the one link the proposal saw. A link marked private is never matched, and is
-  answered exactly as no link at all; two links from one family to the same child are refused as
-  ambiguous. If the link changed since, or was made private, nothing is written.
+  answered exactly as no link at all; a family holding two links to the same child is refused: as
+  ambiguous when both are public, and without saying more when one is marked private. If the link
+  changed since, or was made private, nothing is written.
+- A proposal cannot list a child under a `families` node and remove that child from that family.
 - `document_status` reports the family under `edited`, and for a removal the child too.
 
 ## Why `check` refuses a locked tree

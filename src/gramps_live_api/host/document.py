@@ -427,6 +427,16 @@ def child_relation_shown(key: str) -> str:
     return key or "None"
 
 
+def child_link_unchangeable(field_name: str, family_id: str, child_id: str) -> str:
+    """⛔ The refusal when the family holds another link to the child (/code-review r1, A).
+
+    Exactly one PUBLIC link and at least one more, which may be private: it names
+    nothing of the other link, no ID and no count (OQ-5's form). Two PUBLIC links
+    keep the "ambiguous" text, which the agent can already see is true.
+    """
+    return f"{field_name} on {family_id}: the link to {child_id} cannot be changed by this tool"
+
+
 def field_kind(field_name: Any) -> str | None:
     """⛔ The kind of record an edit's field changes, from EITHER table, or ``None``.
 
@@ -1747,6 +1757,7 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     # committed-change rule** (plan C2): specific before general.
     _check_edits(edits, bound=bound)
     _check_links(edits, known, events)
+    _check_removed_children_not_attached(edits, families, people)
     _check_name_targets(citations, people, edits, kind_of)
 
     # ⛔ **LAST, so a specific refusal is never shadowed by this one.**
@@ -2119,6 +2130,57 @@ def _check_links(
                 f"{deleted[str(named)]!r} deletes. A record being deleted cannot also be "
                 "attached to; leave one of them out."
             )
+
+
+def _check_removed_children_not_attached(
+    edits: Sequence[dict[str, Any]],
+    families: Sequence[dict[str, Any]],
+    people: Sequence[dict[str, Any]],
+) -> None:
+    """⛔ A ``families`` node may not list a child this graph removes from that family.
+
+    G4 PR 2, /code-review r1 finding B, PR 1's precedent (Codex r1: an ``events``
+    node naming an event the graph deletes). The dialog would list the child
+    under ATTACHING TO EXISTING and also as removed, and the outcome would report
+    the family attached. Refused when a ``families`` node's ``gramps_id`` is a
+    ``remove_child``'s family and its ``children`` include a ``people`` node whose
+    ``gramps_id`` is that edit's child.
+
+    ⭐ **The writer's own key** (PR 1, Codex r2): ``_existing`` looks a node up by
+    ``str(gramps_id)`` when it is truthy, for the family node and the people node
+    alike, so a numeric ``gramps_id`` is compared as its string. The writer's
+    twin, ``_removed_children_not_attached_or_refuse``, uses the same rule. A
+    node's ``children`` is the ONLY channel by which the writer adds a child link.
+
+    ⭐ **``child_relation`` beside such a node is accepted, on purpose.** The child
+    stays a child: the writer skips a child the family already holds, so the
+    ATTACHING section's "already in this family" stays true, and the EDITING line
+    shows the change from the tree's before-value. Nothing the dialog says is false.
+    """
+    removed: dict[tuple[str, str], str] = {
+        (str(edit.get("gramps_id")), str(edit.get("child"))): str(edit.get("id"))
+        for edit in edits
+        if edit.get("field") == REMOVE_CHILD
+    }
+    if not removed:
+        return
+    person_ids = {
+        str(node.get("id")): str(node["gramps_id"]) for node in people if node.get("gramps_id")
+    }
+    for family in families:
+        named = family.get("gramps_id")
+        if not named:
+            continue
+        for child in family.get("children") or []:
+            child_id = person_ids.get(str(child))
+            if child_id is None:
+                continue
+            local = removed.get((str(named), child_id))
+            if local is not None:
+                raise GraphInvalid(
+                    f"family {family.get('id')!r} names {named} and lists {child_id} as a "
+                    f"child, which the edit {local!r} removes from it. Leave one of them out."
+                )
 
 
 def _check_child_pair(
