@@ -776,7 +776,8 @@ class SourceAlreadyCited:
 
     through: tuple[str, ...]
     """The target's PUBLIC citations of that source, by Gramps ID, each once, in
-    the target's own order. Never empty."""
+    the target's own order, less any this proposal removes from that target
+    (``remove_citation``, G4 PR 3). Never empty."""
 
 
 @dataclass(frozen=True)

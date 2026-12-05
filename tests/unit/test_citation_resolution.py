@@ -403,3 +403,52 @@ def test_a_log_is_never_written_by_resolution() -> None:
     log = Log()
     resolve(citation_world(log), uncite(), delcite())
     assert log.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Codex r1 finding 1: #328's warning is net of this proposal's removals (W4)
+# ---------------------------------------------------------------------------
+
+REPLACEMENT = dict(
+    source=dict(id="s", gramps_id="S9001"),
+    families=[dict(id="f", gramps_id="F9001")],
+    citations=[dict(id="cnew", page="folio 3", attach_to=["f"])],
+)
+"""A NEW citation of S9001 attached to F9001, which cites S9001 through C9002."""
+
+
+def _sourced(tree: CitationTree, *edits: dict[str, Any]) -> list[tuple[str, str, tuple[str, ...]]]:
+    resolution = resolve(tree, *edits, **REPLACEMENT)
+    assert resolution.refusal() is None, resolution.refusal()
+    return [(e.citation, e.target, e.through) for e in resolution.already_sourced]
+
+
+def _replacing() -> CitationTree:
+    tree = citation_world()
+    tree.people["H_P1"].citation_list[:] = []
+    return tree
+
+
+def test_f1_a_removed_duplicate_is_not_counted_for_its_target() -> None:
+    assert _sourced(_replacing(), uncite(), delcite()) == []
+
+
+def test_f1_a_removal_without_a_delete_is_netted_too() -> None:
+    assert _sourced(_replacing(), uncite()) == []
+
+
+def test_f1_a_target_keeping_another_citation_of_the_source_still_warns() -> None:
+    tree = _replacing()
+    tree.families["H_F1"].citation_list.append("H_C1")
+    assert _sourced(tree, uncite(), delcite()) == [("cnew", "F9001", ("C9001",))]
+
+
+def test_f1_a_removal_from_another_record_does_not_net() -> None:
+    tree = citation_world()
+    assert _sourced(tree, uncite(**{"from": "I9001"}, from_kind="person")) == [
+        ("cnew", "F9001", ("C9002",))
+    ]
+
+
+def test_f1_control_no_removal_still_warns() -> None:
+    assert _sourced(_replacing()) == [("cnew", "F9001", ("C9002",))]

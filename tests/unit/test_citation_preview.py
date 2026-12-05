@@ -165,3 +165,28 @@ def test_the_caller_preview_names_ids_and_looks_nothing_up() -> None:
         "cites it)"
     ) in text
     assert "Larkspur" not in text
+
+
+# ---------------------------------------------------------------------------
+# Codex r1 finding 1: the dialog's #328 fact is net of this proposal's removals
+# ---------------------------------------------------------------------------
+
+
+def _attaching(text: str) -> str:
+    return text.split("ATTACHING TO EXISTING")[1]
+
+
+def test_f1_the_fact_is_absent_when_the_duplicate_is_removed_from_the_record() -> None:
+    from tests.unit.test_citation_resolution import REPLACEMENT
+
+    text = dialog(unused(citation_world()), uncite(), delcite(), **REPLACEMENT)
+    assert "already cites S9001" not in _attaching(text)
+
+
+def test_f1_the_fact_names_only_the_citation_the_record_keeps() -> None:
+    from tests.unit.test_citation_resolution import REPLACEMENT
+
+    tree = unused(citation_world())
+    tree.families["H_F1"].citation_list.append("H_C1")
+    text = flat(_attaching(dialog(tree, uncite(), delcite(), **REPLACEMENT)))
+    assert "already cites S9001 through: C9001" in text and "C9002" not in text

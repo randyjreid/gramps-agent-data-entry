@@ -393,6 +393,17 @@ class CitationTree(LinkTree):
     def get_source_from_handle(self, handle: str) -> Any:
         return self.others.get(handle)
 
+    def get_source_from_gramps_id(self, gramps_id: str) -> Any:
+        """A ``source`` node naming an existing source resolves (Codex r1, #328's netting)."""
+        return next(
+            (
+                o
+                for o in self.others.values()
+                if isinstance(o, TreeSource) and o.gramps_id == gramps_id
+            ),
+            None,
+        )
+
     def get_media_from_handle(self, handle: str) -> Any:
         return self.others.get(handle)
 

@@ -737,8 +737,10 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
 
     ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
     one ``idle_add`` callback may do). One keyed lookup per requested node, per
-    edit target and per event or child a link edit names. Beyond those, every
-    read walks a record **the graph names**, and none walks the tree:
+    edit target, and per event, child or record that a link or citation edit
+    names. Beyond those, every read walks a record **the graph names** or, for an
+    event or citation edit, a record that refers to one (its backlinks), and none
+    walks the tree:
 
     - a person's birth event; an event's place; a citation's source; a family's
       parents, each parent's birth event, and one read per child
@@ -759,11 +761,16 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
       event list and, where it is shown, its display as above; for a deleted
       event, its own citations, notes and place; for a removed name, a removed
       event reference or a removed child link, the citations and notes on it;
-      and for a removed child link, the child's parent-family list.
+      and for a removed child link, the child's parent-family list;
+    - for a citation edit, what ``_citation_remove_state``, ``_citation_referrers``,
+      ``_citations_in_parts`` and ``_citation_references`` read: a citation delete
+      reads the records that cite the citation, including the citations on their
+      parts.
 
     A document names a handful of records, but **one record can hold hundreds of
     citations or events, so the cost scales with the records named, not with the
-    document's length.**
+    document's length**, and a citation delete's cost grows with the number of
+    records that cite the citation.
 
     A node that does not resolve comes back with ``found=False`` rather than
     raising, so the caller can refuse the **whole batch** naming every missing
@@ -2172,7 +2179,10 @@ def _already_sourced(
     its source, its own or the graph's by the writer's fallback, resolved found
     and public, so it is in ``gated`` (W2); a target resolved found, public and
     attach-purpose, so it is in ``gated`` too -- edit targets never are (W3); that
-    target holds a public citation of that same source (W4); only public
+    target holds a public citation of that same source that this proposal does
+    not remove from it (W4, G4 PR 3 Codex r1: a ``remove_citation`` of that
+    citation from that record, keyed by the citation's Gramps ID, ``from_kind``
+    and ``from``, the strings the writer looks up); only public
     citations are named, a private one neither named nor counted, and an
     unreadable list gives no entry (W5); and at most one entry per (citation,
     target), in ``attach_to``'s first-occurrence order (W6).
@@ -2191,6 +2201,14 @@ def _already_sourced(
     by_local = {node.local_id: node for node in found if node.found}
     fallback = parsed.source.get("id") if parsed.source else None
     entries: list[document.SourceAlreadyCited] = []
+    # ⭐ W4's netting: the writer removes these before the citations pass attaches
+    # the new citation, so the record no longer holds them by then. From the
+    # graph alone; no tree read.
+    removed = {
+        (str(edit["gramps_id"]), str(edit["from_kind"]), str(edit["from"]))
+        for edit in parsed.edits
+        if edit.get("field") == document.REMOVE_CITATION
+    }
     # ⭐ **Each target walked ONCE per call** (/code-review r1): target handle ->
     # {source handle -> its PUBLIC citation IDs, in the target's list order}.
     # ``None`` records a list that could not be read, so it gives no entry and
@@ -2248,6 +2266,9 @@ def _already_sourced(
                 index[target_handle] = cited_by(record)
             held_by_source = index[target_handle]
             through = held_by_source.get(source_handle, ()) if held_by_source else ()
+            through = tuple(
+                cited for cited in through if (cited, held.kind, held.gramps_id) not in removed
+            )
             if through:
                 entries.append(
                     document.SourceAlreadyCited(

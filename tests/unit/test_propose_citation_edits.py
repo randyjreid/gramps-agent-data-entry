@@ -245,3 +245,35 @@ def test_r3_f3_a_non_string_field_is_refused_by_parse_not_a_type_error(tmp_path:
     with pytest.raises(document.GraphInvalid, match="which is not one an edit can change"):
         tools.propose_citation_edits(dict(edits=[dict(id="e1", gramps_id="C9001", field=["x"])]))
     assert _stored(tree) == []
+
+
+# ---------------------------------------------------------------------------
+# Codex r1 finding 1: the propose-time #328 warning is net of the removals
+# ---------------------------------------------------------------------------
+
+
+def _replacement(edits: list[dict[str, Any]]) -> dict[str, Any]:
+    return dict(
+        source=dict(id="s", gramps_id="S9001"),
+        families=[dict(id="f", gramps_id="F9001")],
+        citations=[dict(id="cnew", page="folio 3", attach_to=["f"])],
+        edits=edits,
+    )
+
+
+def test_f1_a_replacement_for_a_removed_duplicate_is_not_warned_about(tmp_path: Path) -> None:
+    database = citation_world(Log())
+    database.people["H_P1"].citation_list[:] = []
+    answer, tree = _propose_live(tmp_path, database, _replacement([uncite(), delcite()]))
+    assert isinstance(answer, dict), answer
+    assert "warnings" not in answer
+    assert len(_stored(tree)) == 1
+
+
+def test_f1_control_without_the_removal_the_warning_is_returned(tmp_path: Path) -> None:
+    database = citation_world(Log())
+    database.people["H_P1"].citation_list[:] = []
+    answer, _ = _propose_live(tmp_path, database, _replacement([]))
+    assert isinstance(answer, dict), answer
+    (warning,) = answer["warnings"]
+    assert "family F9001 already cites source S9001 through C9002" in warning
