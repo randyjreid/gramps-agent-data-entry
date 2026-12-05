@@ -479,9 +479,11 @@ one, leave its attach out: attaching it again is refused.
   holding it exactly once. If the citation or that reference changed since, nothing is written. A
   record holding the citation twice in its own list is refused as ambiguous.
 - A delete is refused while anything still cites the citation: any record, in its own list or
-  inside a part, or a note whose text links to it. The records are named when they and every
-  remaining reference are public, with a note when the reference is inside a part (which this tool
-  cannot remove); otherwise the refusal says only that the citation is still in use.
+  inside a part, or a note whose text links to it. The records are named when each is a person,
+  event, family or place and they and every remaining reference are public, with a note when the
+  reference is inside a part (which this tool cannot remove); otherwise, including whenever a media
+  object, source, repository, another citation or a note cites it, the refusal says only that the
+  citation is still in use.
 - The write removes, then deletes, then attaches the kept citation, in one transaction.
 - `document_status` reports the records changed under `edited` and the deleted citations under
   `deleted`, listed from the undo record as they are, like deleted events.

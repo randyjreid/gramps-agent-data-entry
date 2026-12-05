@@ -610,7 +610,8 @@ One edit per citation and record, and one delete per citation; a citations
 node may not name a citation being deleted. Event and child links go
 through propose_links, field changes through propose_edit; this tool
 refuses both. A private record is refused by name; a delete refused because
-of a record you cannot see says only that it is still in use.
+of anything but a visible person, event, family or place says only that it is
+still in use.
 """
 
 

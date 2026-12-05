@@ -230,6 +230,25 @@ def test_c2_any_other_backlink_class_remains(class_name: str) -> None:
     assert accessor._citation_still_in_use("C9002") in message
 
 
+@pytest.mark.parametrize("class_name", ["Media", "Source", "Citation", "Repository", "Note"])
+def test_c2_a_public_present_backlink_of_another_class_gives_the_generic_text(
+    class_name: str,
+) -> None:
+    """/code-review r1 (fix round 3, option D): PUBLIC and present, still unnamed.
+
+    The test above uses a handle the tree does not hold, so it cannot tell
+    "public" from "missing". The description says the generic form follows
+    anything but a visible person, event, family or place, and this is that.
+    """
+    tree = citation_world()
+    tree.people["H_P1"].citation_list[:] = []
+    tree.others["H_X1"] = LinkRecord("H_X1", "X9001")
+    tree.extra_backlinks["H_C2"] = [(class_name, "H_X1")]
+    message = str(resolve(tree, uncite(), delcite()).refusal())
+    assert accessor._citation_still_in_use("C9002") in message
+    assert "X9001" not in message and "still cited by" not in message
+
+
 def test_c2_a_failing_lookup_refuses_and_never_reads_as_unused() -> None:
     tree = citation_world()
     tree.backlinks_fail = True

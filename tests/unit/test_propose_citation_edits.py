@@ -218,6 +218,17 @@ def test_r2_the_description_fits_its_budget_in_ascii_with_no_em_dash() -> None:
         assert field_name in text
 
 
+def test_the_description_says_when_a_delete_refusal_is_generic() -> None:
+    """/code-review r1 (fix round 3, option D): not only "a record you cannot see"."""
+    text = " ".join(mcp_server.PROPOSE_CITATION_EDITS_DESCRIPTION.split())
+    assert (
+        "a delete refused because of anything but a visible person, event, family or "
+        "place says only that it is still in use."
+    ) in text
+    assert "a record you cannot see" not in text
+    assert len(mcp_server.PROPOSE_CITATION_EDITS_DESCRIPTION) <= mcp_server.DESCRIPTION_BUDGET
+
+
 def test_the_description_names_each_from_kind() -> None:
     text = mcp_server.PROPOSE_CITATION_EDITS_DESCRIPTION
     assert "(person, event, family or place)" in text
