@@ -736,41 +736,24 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     defeat the only check there is.
 
     ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
-    one ``idle_add`` callback may do). One keyed lookup per requested node, per
-    edit target, and per event, child or record that a link or citation edit
-    names. Beyond those, every read walks a record **the graph names** or, for an
-    event or citation edit, a record that refers to one (its backlinks), and none
-    walks the tree:
+    one ``idle_add`` callback may do). **No call iterates a table of the tree.**
+    Every database read is one of:
 
-    - a person's birth event; an event's place; a citation's source; a family's
-      parents, each parent's birth event, and one read per child
-      (``_display_of``);
-    - one read per child of a family named by ``gramps_id`` (``_children_of``);
-    - every event of a person the proposal adds an event to, and each one's
-      place (``_prior_events_of``);
-    - each attached citation's targets' citation-handle lists, membership only
-      (``_already_cited``);
-    - for #328, one read per citation held by each existing record that a NEW
-      citation of an existing source is attached to. **Each such record is
-      walked once per call, however many new citations reach it**
-      (``_already_sourced``);
-    - for an edit (``_edit_states`` and the helpers it calls): its target's own
-      lists; for a place edit, the event's current place and one keyed lookup
-      of the new place, each with its display; for an edited, shared, removed
-      or deleted event, every record referring to it (backlinks), each with its
-      event list and, where it is shown, its display as above; for a deleted
-      event, its own citations, notes and place; for a removed name, a removed
-      event reference or a removed child link, the citations and notes on it;
-      and for a removed child link, the child's parent-family list;
-    - for a citation edit, what ``_citation_remove_state``, ``_citation_referrers``,
-      ``_citations_in_parts`` and ``_citation_references`` read: a citation delete
-      reads the records that cite the citation, including the citations on their
-      parts.
+    - a lookup by Gramps ID of a record the graph names: a node with a
+      ``gramps_id``, an edit's target, the event, child or record a link or
+      citation edit names, or a place edit's new place (``_by_gramps_id``);
+    - ``find_backlink_handles`` on a record the graph names;
+    - a lookup by handle of one of those backlinks, or of a record reached from
+      a record already read by following a handle it holds (a reference, a
+      citation, a note, a place, a source, a parent or a child).
 
-    A document names a handful of records, but **one record can hold hundreds of
-    citations or events, so the cost scales with the records named, not with the
-    document's length**, and a citation delete's cost grows with the number of
-    records that cite the citation.
+    The helpers that make them are ``_by_gramps_id``, ``_display_of``,
+    ``_children_of``, ``_prior_events_of``, ``_already_sourced`` and
+    ``_edit_states`` with the functions it calls. A
+    document names a handful of records, but **one record can hold, or be
+    referred to by, hundreds of others, so the cost grows with the records the
+    graph names, what they hold and what refers to them, not with the
+    document's length.**
 
     A node that does not resolve comes back with ``found=False`` rather than
     raising, so the caller can refuse the **whole batch** naming every missing
