@@ -341,11 +341,15 @@ def place_not_editable(gramps_id: str) -> str:
 SHARE_EVENT = "share_event"
 REMOVE_EVENT = "remove_event"
 DELETE_EVENT = "delete_event"
+REMOVE_CHILD = "remove_child"
+CHILD_RELATION = "child_relation"
 
 LINK_FIELDS: dict[str, str] = dict(
     share_event="person",
     remove_event="person",
     delete_event="event",
+    remove_child="family",
+    child_relation="family",
 )
 """⭐ **The edits that change which records point at which** (plan G4), and the
 kind of record each one names by ``gramps_id``.
@@ -360,6 +364,8 @@ LINK_KEYS: dict[str, frozenset[str]] = dict(
     share_event=frozenset({"id", "gramps_id", "field", "event", "role"}),
     remove_event=frozenset({"id", "gramps_id", "field", "event"}),
     delete_event=frozenset({"id", "gramps_id", "field"}),
+    remove_child=frozenset({"id", "gramps_id", "field", "child"}),
+    child_relation=frozenset({"id", "gramps_id", "field", "child", "side", "was", "now"}),
 )
 """⛔ Exactly the keys each link edit accepts, as the AGENT sends it. A bound
 field's ``matched`` is the server's; see ``MATCHED_FIELDS``."""
@@ -368,6 +374,8 @@ LINK_LABELS: dict[str, str] = dict(
     share_event="share an event with this person",
     remove_event="remove this person from an event",
     delete_event="delete an unused event",
+    remove_child="remove a child from this family",
+    child_relation="change a child's relationship type",
 )
 
 
@@ -410,12 +418,16 @@ Refused by name in the agent's graph (``parse`` unbound) and REQUIRED in the
 stored graph (``parse(bound=True)``), so the name removed at approval is the one
 the proposal saw (plan C2, review r3 finding 1 and r4 finding 2)."""
 
-MATCHED_FIELDS: frozenset[str] = frozenset({"remove_alternate_name", REMOVE_EVENT, DELETE_EVENT})
+MATCHED_FIELDS: frozenset[str] = frozenset(
+    {"remove_alternate_name", REMOVE_EVENT, DELETE_EVENT, REMOVE_CHILD, CHILD_RELATION}
+)
 """⛔ **Every field bound to what the tree held at proposal** (plan G4, generalising
 C2's removal binding). Unbound ``parse`` refuses ``matched`` on each; bound
 ``parse`` requires it as 64 lowercase hex characters; the server binds each
 from ``/resolve``. ``remove_event`` is bound to the person's one public
-``EventRef`` to that event, ``delete_event`` to the whole ``Event``."""
+``EventRef`` to that event, ``delete_event`` to the whole ``Event``, and
+``remove_child`` and ``child_relation`` (PR 2) to the family's one public
+``ChildRef`` to that child."""
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 

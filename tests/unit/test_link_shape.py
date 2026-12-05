@@ -68,7 +68,13 @@ def test_r1_edit_fields_is_unchanged() -> None:
 
 def test_the_link_fields_are_declared_with_their_kinds() -> None:
     assert (
-        dict(share_event="person", remove_event="person", delete_event="event")
+        dict(
+            share_event="person",
+            remove_event="person",
+            delete_event="event",
+            remove_child="family",
+            child_relation="family",
+        )
         == document.LINK_FIELDS
     )
     assert set(document.LINK_KEYS) == set(document.LINK_FIELDS)
@@ -83,7 +89,13 @@ def test_field_kind_reads_both_tables() -> None:
 
 
 def test_matched_fields_are_the_bound_ones() -> None:
-    assert {"remove_alternate_name", "remove_event", "delete_event"} == document.MATCHED_FIELDS
+    assert {
+        "remove_alternate_name",
+        "remove_event",
+        "delete_event",
+        "remove_child",
+        "child_relation",
+    } == document.MATCHED_FIELDS
 
 
 def test_edit_and_link_targets_name_each_record_once() -> None:

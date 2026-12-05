@@ -439,9 +439,11 @@ class StaleEdit(ValueError):
 SHARE_EVENT = "share_event"
 REMOVE_EVENT = "remove_event"
 DELETE_EVENT = "delete_event"
-LINK_FIELDS = (SHARE_EVENT, REMOVE_EVENT, DELETE_EVENT)
-"""The link fields this writer applies (plan G4, PR 1). A copy of the package's
-``LINK_FIELDS`` keys, bound by ``tests/unit/test_link_writer.py``."""
+REMOVE_CHILD = "remove_child"
+CHILD_RELATION = "child_relation"
+LINK_FIELDS = (SHARE_EVENT, REMOVE_EVENT, DELETE_EVENT, REMOVE_CHILD, CHILD_RELATION)
+"""The link fields this writer applies (plan G4, PR 1 and PR 2). A copy of the
+package's ``LINK_FIELDS`` keys, bound by ``tests/unit/test_link_writer.py``."""
 
 
 def _edits_of(graph):
