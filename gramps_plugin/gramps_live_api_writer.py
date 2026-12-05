@@ -1355,10 +1355,10 @@ def _apply_link_edits(database, trans, edits):
     order, then its removals in DESCENDING index; then the child links (PR 2,
     ``_apply_child_edits``: per family, relations, then removals); then every
     delete, last, so a delete runs only after this graph's removals of its
-    referrers. Within the event pass each person is fetched once and committed
-    once, and within the child pass (``_apply_child_edits``) each family and each
-    removed child is; a person in both passes is fetched again after the first
-    pass committed it, and reads what that pass wrote.
+    referrers. The event pass commits each person it changes once; the child pass
+    (``_apply_child_edits``) commits each family once and each removed child once.
+    A person may be fetched more than once, and a later pass's fetch reads what an
+    earlier pass committed.
 
     Undo is the journal's ``restore`` payloads in REVERSE apply order.
 
