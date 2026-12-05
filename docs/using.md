@@ -456,6 +456,36 @@ proposal. Each tool refuses the other's edits, so a name change and a move need 
 - A proposal cannot list a child under a `families` node and remove that child from that family.
 - `document_status` reports the family under `edited`, and for a removal the child too.
 
+### Merging a duplicate citation: `propose_citation_edits`
+
+`propose_citation_edits` takes the same `edits` list for two changes, and refuses every other edit:
+
+- `remove_citation` (`gramps_id`: the citation; `from`: a record's Gramps ID; `from_kind`:
+  `person`, `event`, `family` or `place`) takes the citation off that record's **own** citations.
+  It never touches a citation held inside a part of the record (a name, an event reference, an
+  attribute). The citation stays in the tree.
+- `delete_citation` (`gramps_id`: the citation) deletes a citation nothing cites, after the removals
+  in the same proposal. Its source, notes and media stay in the tree.
+
+To merge a duplicate into the citation you keep, one proposal attaches the kept one to each record
+citing the duplicate (a `citations` node with its `gramps_id` and `attach_to`), removes the
+duplicate from each of those records, and deletes the duplicate. If a record already cites the kept
+one, leave its attach out: attaching it again is refused.
+
+- The dialog shows each change under **EDITING EXISTING**, headed by the citation as the tree holds
+  it: which record no longer cites it directly, and whether it stays in the tree or is deleted. The
+  kept citation is shown under **ATTACHING TO EXISTING**, as any attach is.
+- Both edits are bound to the citation the proposal saw, and a removal to the record's own list
+  holding it exactly once. If the citation or that reference changed since, nothing is written. A
+  record holding the citation twice in its own list is refused as ambiguous.
+- A delete is refused while anything still cites the citation: any record, in its own list or
+  inside a part, or a note whose text links to it. The records are named when they and every
+  remaining reference are public, with a note when the reference is inside a part (which this tool
+  cannot remove); otherwise the refusal says only that the citation is still in use.
+- The write removes, then deletes, then attaches the kept citation, in one transaction.
+- `document_status` reports the records changed under `edited` and the deleted citations under
+  `deleted`, listed from the undo record as they are, like deleted events.
+
 ## Why `check` refuses a locked tree
 
 > ⚠️ **Why `locked` stops us, when the lock itself forbids nothing.** Gramps' lock is **advisory**: a
