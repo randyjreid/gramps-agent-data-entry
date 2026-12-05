@@ -339,11 +339,13 @@ since, restoring that backup (steps 1 to 7 above) is the exact alternative.
 
 ## Undoing a link change by hand
 
-A proposal made with `propose_links` shares events, removes people's references to events, and
-deletes events. Its completed undo record holds `edited_existing` (the people changed),
+A proposal made with `propose_links` shares events, removes people's references to events,
+deletes events, removes children from families and changes a child's relationship type. Its
+completed undo record holds `edited_existing` (the people and families changed),
 `deleted_existing` (the events deleted) and `edits`, one entry per change **in the order the write
-applied them**: for each person, its shares, then its removals from the highest position down; then
-every delete, last.
+applied them**: for each person, its shares, then its removals from the highest position down; then,
+for each family, its relationship changes, then its child removals from the highest position down;
+then every delete, last.
 
 **Work through `edits` from the LAST entry to the FIRST**, so every recorded position is the one the
 tree had at that step. A move (a share and a removal) is therefore undone removal first, then share.
@@ -354,7 +356,10 @@ Positions count from 0 in the person's list of event references, as Gramps' Even
 | `delete_event` | Re-create the event from `restore.event`, which holds the whole event as Gramps stored it: its handle, its Gramps ID, type, date, description, place, citations, notes and attributes. In Gramps' own interpreter, `json_utils.data_to_object(restore.event)` rebuilds it and `add_event(event, trans, set_gid=False)` puts it back with its handle and Gramps ID. Re-entering it by hand in the Events view gives the same record under a new handle |
 | `remove_event` | Open the person named by `gramps_id`. Put the reference in `restore.ref` back (the event, the role, its privacy and its own citations and notes) **at position `restore.index`**, then set the person's birth and death events back to the positions `restore.birth_ref_index` and `restore.death_ref_index` (`-1` means none) |
 | `share_event` | Open the person. The reference at position `restore.index` should be the one in `restore.ref`. If it is, remove it, and if `restore.slot` is `birth` or `death` the person had no birth (or death) event before: leave them with none. If it is not, the tree has changed since the write: stop, and do not guess |
+| `remove_child` | Open the family named by `gramps_id`. Put the child link in `restore.ref` back (the child, both relationship types, its privacy and its own citations and notes) **at position `restore.index`** in the family's children, then put the family back **at position `restore.family_index`** in the child's parent families (position 0 is the child's main parents). Neither the person nor the family was deleted |
+| `child_relation` | Open the family. On the child link at position `restore.index`, set the `restore.side` relationship (`father` or `mother`) back to `restore.relation` (its `value` is the `ChildRefType`: 0 None, 1 Birth, 2 Adopted, 3 Stepchild, 4 Sponsored, 5 Foster, 6 Unknown) |
 
 ⚠️ **An event's citations, notes and place are untouched by a delete or a removal.** The dialog said
 they stay in the tree. A removed reference's own citations and notes are inside `restore.ref`, and
-come back with it.
+come back with it. A removed child link's own citations and notes are inside `restore.ref` the same
+way.
