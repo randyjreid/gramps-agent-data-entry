@@ -735,9 +735,35 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     the dialog and cancels -- echoing back the name the model supplied would
     defeat the only check there is.
 
-    ⚠️ **One O(1) lookup per requested node, plus a birth date for a person.**
-    R8's accepted risk 4 caps what a single ``idle_add`` callback may do; a
-    document names a handful of people, not a tree's worth.
+    ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
+    one ``idle_add`` callback may do). One keyed lookup per requested node, per
+    edit target and per event or child a link edit names. Beyond those, every
+    read walks a record **the graph names**, and none walks the tree:
+
+    - a person's birth event; an event's place; a citation's source; a family's
+      parents, each parent's birth event, and one read per child
+      (``_display_of``);
+    - one read per child of a family named by ``gramps_id`` (``_children_of``);
+    - every event of a person the proposal adds an event to, and each one's
+      place (``_prior_events_of``);
+    - each attached citation's targets' citation-handle lists, membership only
+      (``_already_cited``);
+    - for #328, one read per citation held by each existing record that a NEW
+      citation of an existing source is attached to. **Each such record is
+      walked once per call, however many new citations reach it**
+      (``_already_sourced``);
+    - for an edit (``_edit_states`` and the helpers it calls): its target's own
+      lists; for a place edit, the event's current place and one keyed lookup
+      of the new place, each with its display; for an edited, shared, removed
+      or deleted event, every record referring to it (backlinks), each with its
+      event list and, where it is shown, its display as above; for a deleted
+      event, its own citations, notes and place; for a removed name, a removed
+      event reference or a removed child link, the citations and notes on it;
+      and for a removed child link, the child's parent-family list.
+
+    A document names a handful of records, but **one record can hold hundreds of
+    citations or events, so the cost scales with the records named, not with the
+    document's length.**
 
     A node that does not resolve comes back with ``found=False`` rather than
     raising, so the caller can refuse the **whole batch** naming every missing
@@ -817,6 +843,7 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     return document.Resolution(
         nodes=tuple(found),
         already_cited=_already_cited(parsed, found, gated),
+        already_sourced=_already_sourced(database, parsed, found, gated),
         edits=_edit_states(database, parsed, targets, bound=bound),
     )
 
@@ -1873,6 +1900,109 @@ def _already_cited(
                 # the owner cannot act on.
                 continue
     return tuple(pairs)
+
+
+def _already_sourced(
+    database: typing.Any,
+    parsed: document.Graph,
+    found: list[document.Resolved],
+    gated: dict[str, typing.Any],
+) -> tuple[document.SourceAlreadyCited, ...]:
+    """Every NEW citation whose existing target already cites its source (#328).
+
+    ⭐ **An entry exists only if W1 to W6 all hold:** the citation is new (W1);
+    its source, its own or the graph's by the writer's fallback, resolved found
+    and public, so it is in ``gated`` (W2); a target resolved found, public and
+    attach-purpose, so it is in ``gated`` too -- edit targets never are (W3); that
+    target holds a public citation of that same source (W4); only public
+    citations are named, a private one neither named nor counted, and an
+    unreadable list gives no entry (W5); and at most one entry per (citation,
+    target), in ``attach_to``'s first-occurrence order (W6).
+
+    ⛔ **A new source or a new target can never match**: neither is in ``gated``.
+
+    ⚠️ The read is the one ``list_citations`` makes: the target's own handle
+    list, each citation fetched through ``_public``, its source compared by
+    handle. Nothing ungated is read.
+
+    ⚠️ **One list read and one fetch per citation of each existing target, once
+    per call**, on the main thread, however many new citations reach that
+    target. R8's accepted risk 4 caps per-callback work; a record can hold
+    hundreds of citations, so this scales with the records the graph names.
+    """
+    by_local = {node.local_id: node for node in found if node.found}
+    fallback = parsed.source.get("id") if parsed.source else None
+    entries: list[document.SourceAlreadyCited] = []
+    # ⭐ **Each target walked ONCE per call** (/code-review r1): target handle ->
+    # {source handle -> its PUBLIC citation IDs, in the target's list order}.
+    # ``None`` records a list that could not be read, so it gives no entry and
+    # is not read again for the next new citation. Never returned or logged.
+    index: dict[typing.Any, dict[typing.Any, tuple[str, ...]] | None] = {}
+
+    def cited_by(record: typing.Any) -> dict[typing.Any, tuple[str, ...]] | None:
+        by_source: dict[typing.Any, list[str]] = {}
+        named: set[typing.Any] = set()
+        try:
+            for handle in record.get_citation_list():
+                if handle in named:
+                    continue
+                named.add(handle)
+                # ⛔ A private citation is skipped here: never named, never counted.
+                other = _public(database.get_citation_from_handle(handle))
+                if other is None:
+                    continue
+                by_source.setdefault(other.get_reference_handle(), []).append(
+                    str(other.get_gramps_id())
+                )
+        except Exception:
+            # ⚠️ An unreadable list is NOT reported: an absent warning makes no
+            # claim, and a guessed one would be a claim about the tree.
+            return None
+        return {source: tuple(ids) for source, ids in by_source.items()}
+
+    for citation in parsed.citations:
+        if citation.get("gramps_id"):
+            continue
+        source_local = str(citation.get("source") or fallback or "")
+        source_node = by_local.get(source_local)
+        if source_node is None or source_node.kind != "source" or source_local not in gated:
+            continue
+        try:
+            source_handle = gated[source_local].get_handle()
+        except Exception:
+            continue
+        # ⚠️ One entry per target even when ``attach_to`` names it twice: the
+        # writer collapses that to one edge (W6).
+        seen: set[typing.Any] = set()
+        for target in citation.get("attach_to") or []:
+            held = by_local.get(target)
+            if held is None or target not in gated:
+                continue
+            try:
+                record = gated[target]
+                target_handle = record.get_handle()
+            except Exception:
+                continue
+            if target_handle in seen:
+                continue
+            seen.add(target_handle)
+            if target_handle not in index:
+                index[target_handle] = cited_by(record)
+            held_by_source = index[target_handle]
+            through = held_by_source.get(source_handle, ()) if held_by_source else ()
+            if through:
+                entries.append(
+                    document.SourceAlreadyCited(
+                        citation=str(citation.get("id")),
+                        source=source_node.gramps_id,
+                        kind=held.kind,
+                        target=held.gramps_id,
+                        # ⭐ The ``attach_to`` entry itself: what the agent drops.
+                        target_local=str(target),
+                        through=through,
+                    )
+                )
+    return tuple(entries)
 
 
 def _prior_events_of(
