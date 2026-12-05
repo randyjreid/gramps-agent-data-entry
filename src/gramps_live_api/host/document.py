@@ -28,7 +28,7 @@ import json
 import os
 import re
 import string
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -605,6 +605,31 @@ class EditState:
 
 
 @dataclass(frozen=True)
+class SourceAlreadyCited:
+    """A NEW citation whose existing target already cites its source (#328).
+
+    ⭐ Every field is the agent's own local id or a PUBLIC Gramps ID, so this can
+    cross ``/resolve`` and reach the agent. No display value is carried.
+    """
+
+    citation: str
+    """The new citation's local id."""
+
+    source: str
+    """The source's Gramps ID (the citation's own, or the graph's by fallback)."""
+
+    kind: str
+    """The target's kind: ``person``, ``place``, ``event`` or ``family``."""
+
+    target: str
+    """The target's Gramps ID."""
+
+    through: tuple[str, ...]
+    """The target's PUBLIC citations of that source, by Gramps ID, each once, in
+    the target's own order. Never empty."""
+
+
+@dataclass(frozen=True)
 class Resolution:
     """Every requested node, looked up."""
 
@@ -642,6 +667,18 @@ class Resolution:
     ⚠️ **The cost taken:** one already-cited target refuses the whole graph, which
     must be resubmitted without it. An agent that followed the description's
     ``list_citations`` advice never meets this."""
+
+    already_sourced: tuple[SourceAlreadyCited, ...] = ()
+    """Every NEW citation attached to an existing record that already cites the
+    same source through a PUBLIC citation (#328).
+
+    ⛔ **A warning, never a refusal**: it is not in ``refusal()``. A different page
+    or image of one source is a real second citation, so only the agent and the
+    owner can say whether this one is a duplicate. The agent is told in the
+    propose answer's ``warnings``; the dialog states the fact.
+
+    ⚠️ **Private citations are neither named nor counted.** Where every match is
+    private there is no entry, because a hint would reveal the record."""
 
     @property
     def missing(self) -> tuple[Resolved, ...]:
@@ -767,6 +804,27 @@ def already_cited_message(pairs: Sequence[tuple[str, str]]) -> str:
         "Drop each of those targets from that citation's 'attach_to' and propose "
         "again; list_citations shows what a record already cites."
     )
+
+
+def source_already_cited_warning(entry: SourceAlreadyCited) -> str:
+    """⛔ The agent's warning for one #328 entry. **ONE copy**, ASCII only.
+
+    A warning, not a refusal: the proposal is stored. It names only the agent's
+    own local id and public Gramps IDs.
+    """
+    target = entry.target
+    return (
+        f"{entry.kind} {target} already cites source {entry.source} through "
+        f"{', '.join(entry.through)}. Citation {entry.citation} adds another citation "
+        f"of that source to it. If it records the same thing, drop {target} from "
+        f"{entry.citation}'s attach_to; list_citations shows what {target} already "
+        "cites. A different page or image can be a real second citation."
+    )
+
+
+def source_already_cited_fact(entry: SourceAlreadyCited) -> str:
+    """The dialog's line for one #328 entry: a fact, never a warning (OQ4)."""
+    return f"already cites {entry.source} through: {', '.join(entry.through)}"
 
 
 def requested(graph: Graph) -> tuple[Requested, ...]:
@@ -2805,6 +2863,7 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     # ⛔ ``purpose == "attach"`` only: a record an edit changes is shown under
     # EDITING EXISTING, never as something being attached to (plan C2).
     attaching = [n for n in (resolution or Resolution()).nodes if n.found and n.purpose == "attach"]
+    already_sourced = (resolution or Resolution()).already_sourced
     if attaching:
         out.append("ATTACHING TO EXISTING")
         out.append("")
@@ -2849,6 +2908,22 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
                             "        ",
                         )
                     )
+            # ⛔ **#328: a source this record ALREADY cites, stated as a fact.**
+            # Same convention as ``already has:`` above: information, not
+            # judgement, and no warning. Public citations only; the accessor never
+            # puts a private one in an entry. Keyed on (kind, Gramps ID), because
+            # IDs are unique only within a kind. Two new citations of one source
+            # on this record give two entries with one fact, so the line is
+            # stated once.
+            facts: list[str] = []
+            for sourced in already_sourced:
+                fact = source_already_cited_fact(sourced)
+                if (sourced.kind, sourced.target) == (node.kind, node.gramps_id) and (
+                    fact not in facts
+                ):
+                    facts.append(fact)
+            for fact in facts:
+                out.extend(_wrap(fact, "        "))
             # ⛔ An attached EVENT is recorded as rendered here.
             #
             # ⚠️ Without this it rendered under ATTACHING TO EXISTING **and again
@@ -3365,22 +3440,73 @@ def caller_preview(graph: Graph) -> str:
     new_citations = [c for c in graph.citations if not c.get("gramps_id")]
     if new_citations:
         out.append(f"  {len(new_citations)} citations (created new)")
+        # ⛔ **#330: where each new citation goes**, one line per citation, from
+        # the graph alone. The count said a citation was made and never where,
+        # so a citation on the wrong record read exactly like a right one.
+        targets_of = _caller_citation_targets(graph)
+        for citation in new_citations:
+            out.append(f"      {citation.get('id')} -> {targets_of(citation)}")
     # ⭐ Notes alone keep the shared line: they are still always created.
     if graph.notes:
         out.append(f"  {len(graph.notes)} notes (always created new)")
     # ⛔ Families are NOT always created new any more, and saying so here was a
     # false statement to the caller about what its own proposal would do. One
     # carrying a gramps_id is added to instead.
-    joining = [f for f in graph.families if f.get("gramps_id")]
+    existing_families = [f for f in graph.families if f.get("gramps_id")]
     new_families = [f for f in graph.families if not f.get("gramps_id")]
     if new_families:
         out.append(f"  {len(new_families)} families (created new)")
+    # ⛔ **#329: "adding children" only where children are named.** An existing
+    # family that is only cited, noted or given an event gains no child, and
+    # the sentence said it would. Split, so a family naming children keeps the
+    # original sentence exactly.
+    joining = [f for f in existing_families if f.get("children")]
+    childless = [f for f in existing_families if not f.get("children")]
     if joining:
         out.append(
             f"  {len(joining)} families (adding children to a family already in the tree; "
             "its recorded parents are not changed)"
         )
+    if childless:
+        out.append(
+            f"  {len(childless)} families already in the tree, no children named, its "
+            "recorded parents not changed: " + ", ".join(str(f["gramps_id"]) for f in childless)
+        )
     return "\n".join(out).rstrip()
+
+
+def _caller_citation_targets(graph: Graph) -> Callable[[dict[str, Any]], str]:
+    """A function naming one new citation's ``attach_to`` targets (#330).
+
+    ⭐ **From the graph alone**, like the rest of the caller preview: an existing
+    target is ``<kind> <gramps_id>``, a new one ``<kind> <local id> (new)``, and
+    an added alternate name ``alternate name <edit id> on <gramps_id>``. The kind
+    is always named, because Gramps IDs are unique only within a kind.
+
+    ⛔ **Each target once, in first-occurrence order, because the WRITER
+    de-duplicates** (``_unique``, as ``undrawn`` in ``preview`` does).
+    """
+    named: dict[Any, str] = {}
+    for group in ("people", "places", "events", "families"):
+        kind = ATTACHABLE[group]
+        for entry in _entries(graph, group):
+            local = entry.get("id")
+            named[local] = (
+                f"{kind} {entry['gramps_id']}"
+                if entry.get("gramps_id")
+                else f"{kind} {local} (new)"
+            )
+    for edit in graph.edits:
+        if edit.get("field") == ADD_NAME:
+            named[edit.get("id")] = f"alternate name {edit.get('id')} on {edit.get('gramps_id')}"
+
+    def targets_of(citation: dict[str, Any]) -> str:
+        targets = list(dict.fromkeys(citation.get("attach_to") or []))
+        if not targets:
+            return "attached to nothing"
+        return ", ".join(named.get(target, str(target)) for target in targets)
+
+    return targets_of
 
 
 def _caller_edit_line(edit: dict[str, Any]) -> str:

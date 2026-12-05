@@ -690,7 +690,7 @@ class Tools:
         # was reported missing, while /find/events answers the same empty result
         # for "no such person" and for "a person with no events", so a
         # nonexistent person passed. **A search is not an existence check.**
-        missing, already_cited, unappliable, matched = self._resolution(parsed)
+        missing, already_cited, unappliable, matched, sourced = self._resolution(parsed)
         if missing:
             # ⛔ The advice comes from ``document.how_to_resolve_them()`` rather
             # than being spelled again here. Two copies of one sentence is how
@@ -749,11 +749,17 @@ class Tools:
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(record, handle, ensure_ascii=False, indent=2)
 
-        return {
+        answer: dict[str, object] = {
             "proposal_id": proposal_id,
             "summary": document.summary(parsed),
             "preview": document.caller_preview(parsed),
         }
+        # ⭐ #328: a WARNING beside ``preview``, never inside it, and only when
+        # there is one (OQ5). ``preview`` stays built from the graph alone, so
+        # ``pending_documents`` still shows exactly what this returned.
+        if sourced:
+            answer["warnings"] = [document.source_already_cited_warning(e) for e in sourced]
+        return answer
 
     def approve_document(self, proposal_id: str) -> dict[str, object]:
         """Load the STORED graph and put it in front of the owner in Gramps.
@@ -1126,10 +1132,17 @@ class Tools:
 
     def _resolution(
         self, parsed: document.Graph
-    ) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]], dict[str, str]]:
-        """Missing ids, already-cited pairs, unappliable edits, and each removal's digest.
+    ) -> tuple[
+        list[str],
+        list[tuple[str, str]],
+        list[tuple[str, str]],
+        dict[str, str],
+        list[document.SourceAlreadyCited],
+    ]:
+        """Missing ids, already-cited pairs, unappliable edits, each removal's
+        digest, and the #328 already-sourced entries.
 
-        ⭐ All four come from one ``/resolve`` answer, computed by ``resolve_nodes``
+        ⭐ All five come from one ``/resolve`` answer, computed by ``resolve_nodes``
         -- the function approval uses -- so proposal and approval decide alike.
 
         ⛔ **It runs whenever the graph names a record OR carries an edit** (plan
@@ -1139,7 +1152,7 @@ class Tools:
         attach id.
         """
         if not document.requested(parsed) and not parsed.edits:
-            return [], [], [], {}
+            return [], [], [], {}, []
         answer = self._post("/resolve", parsed.as_dict())
         rows = answer.get("missing")
         missing = [str(x) for x in rows] if isinstance(rows, list) else []
@@ -1161,7 +1174,24 @@ class Tools:
             for row in bound:
                 if isinstance(row, dict):
                     matched[str(row.get("id"))] = str(row.get("digest"))
-        return missing, pairs, unappliable, matched
+        # ⭐ #328, read defensively: an answer without the key (every answer
+        # with nothing to warn about, and any older host) reads as none.
+        sourced: list[document.SourceAlreadyCited] = []
+        warned = answer.get("already_sourced")
+        if isinstance(warned, list):
+            for row in warned:
+                through = row.get("through") if isinstance(row, dict) else None
+                if isinstance(row, dict) and isinstance(through, list) and through:
+                    sourced.append(
+                        document.SourceAlreadyCited(
+                            citation=str(row.get("citation")),
+                            source=str(row.get("source")),
+                            kind=str(row.get("kind")),
+                            target=str(row.get("target")),
+                            through=tuple(str(x) for x in through),
+                        )
+                    )
+        return missing, pairs, unappliable, matched, sourced
 
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:
         """A POST to the host, answered as JSON."""
