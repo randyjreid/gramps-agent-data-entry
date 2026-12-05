@@ -95,6 +95,8 @@ def test_matched_fields_are_the_bound_ones() -> None:
         "delete_event",
         "remove_child",
         "child_relation",
+        "remove_citation",
+        "delete_citation",
     } == document.MATCHED_FIELDS
 
 

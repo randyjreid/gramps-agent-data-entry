@@ -437,15 +437,68 @@ def child_link_unchangeable(field_name: str, family_id: str, child_id: str) -> s
     return f"{field_name} on {family_id}: the link to {child_id} cannot be changed by this tool"
 
 
+REMOVE_CITATION = "remove_citation"
+DELETE_CITATION = "delete_citation"
+
+CITATION_FIELDS: dict[str, str] = dict(
+    remove_citation="citation",
+    delete_citation="citation",
+)
+"""⭐ **The edits that take a citation off a record or out of the tree** (plan G4
+PR 3, T7 and T8), and the kind of record each names by ``gramps_id``.
+
+⛔ **A sibling of ``LINK_FIELDS``, never a part of it** (owner, OQ-A option C):
+``propose_links``' description cannot hold them within its budget, so they are
+proposed through ``propose_citation_edits``, which refuses every other field.
+Every machinery site that handles a link edit asks ``is_link_field``, which reads
+both tables; the routing sites (``_wrong_tool``) keep each table apart."""
+
+CITATION_KEYS: dict[str, frozenset[str]] = dict(
+    remove_citation=frozenset({"id", "gramps_id", "field", "from", "from_kind"}),
+    delete_citation=frozenset({"id", "gramps_id", "field"}),
+)
+"""⛔ Exactly the keys each citation edit accepts, as the AGENT sends it. Both are
+bound: ``matched`` is the server's (``MATCHED_FIELDS``)."""
+
+CITATION_LABELS: dict[str, str] = dict(
+    remove_citation="remove a citation from a record",
+    delete_citation="delete an unused citation",
+)
+
+CITATION_FROM_KINDS: tuple[str, ...] = ("person", "event", "family", "place")
+"""A ``remove_citation``'s ``from_kind``: the kinds whose OWN citation list the
+writer's citations pass attaches to (``_attach``), and so the kinds it removes from."""
+
+FROM_SUFFIX = ":from"
+"""The synthetic local id of the record a ``remove_citation`` names: ``<edit id>:from``."""
+
+
+def is_link_field(field_name: Any) -> bool:
+    """⛔ True for a field of ``LINK_FIELDS`` or ``CITATION_FIELDS``.
+
+    The one test every MACHINERY site makes (parse, resolution, the dialog, the
+    writer), so the citation fields ride the link machinery whole. The two
+    ROUTING sites keep the tables apart: each tool refuses the other's fields.
+    """
+    return isinstance(field_name, str) and (
+        field_name in LINK_FIELDS or field_name in CITATION_FIELDS
+    )
+
+
 def field_kind(field_name: Any) -> str | None:
-    """⛔ The kind of record an edit's field changes, from EITHER table, or ``None``.
+    """⛔ The kind of record an edit's field changes, from ANY of the three tables, or ``None``.
 
     The one combined accessor (plan G4, OQ-1): ``EDIT_FIELDS`` stays the C2
-    declaration, byte-identical, and ``LINK_FIELDS`` sits beside it.
+    declaration, byte-identical, and ``LINK_FIELDS`` and ``CITATION_FIELDS`` sit
+    beside it.
     """
     if not isinstance(field_name, str):
         return None
-    return EDIT_FIELDS.get(field_name) or LINK_FIELDS.get(field_name)
+    return (
+        EDIT_FIELDS.get(field_name)
+        or LINK_FIELDS.get(field_name)
+        or CITATION_FIELDS.get(field_name)
+    )
 
 
 ADD_NAME = "add_alternate_name"
@@ -477,7 +530,15 @@ stored graph (``parse(bound=True)``), so the name removed at approval is the one
 the proposal saw (plan C2, review r3 finding 1 and r4 finding 2)."""
 
 MATCHED_FIELDS: frozenset[str] = frozenset(
-    {"remove_alternate_name", REMOVE_EVENT, DELETE_EVENT, REMOVE_CHILD, CHILD_RELATION}
+    {
+        "remove_alternate_name",
+        REMOVE_EVENT,
+        DELETE_EVENT,
+        REMOVE_CHILD,
+        CHILD_RELATION,
+        REMOVE_CITATION,
+        DELETE_CITATION,
+    }
 )
 """⛔ **Every field bound to what the tree held at proposal** (plan G4, generalising
 C2's removal binding). Unbound ``parse`` refuses ``matched`` on each; bound

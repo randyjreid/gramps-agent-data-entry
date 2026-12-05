@@ -445,6 +445,16 @@ LINK_FIELDS = (SHARE_EVENT, REMOVE_EVENT, DELETE_EVENT, REMOVE_CHILD, CHILD_RELA
 """The link fields this writer applies (plan G4, PR 1 and PR 2). A copy of the
 package's ``LINK_FIELDS`` keys, bound by ``tests/unit/test_link_writer.py``."""
 
+REMOVE_CITATION = "remove_citation"
+DELETE_CITATION = "delete_citation"
+CITATION_FIELDS = (REMOVE_CITATION, DELETE_CITATION)
+"""The citation fields this writer applies (plan G4 PR 3). A copy of the package's
+``CITATION_FIELDS`` keys, bound by ``tests/unit/test_citation_writer.py``.
+``LINK_FIELDS`` above is unchanged: its own binding test asserts tuple equality."""
+
+_ALL_LINK_FIELDS = LINK_FIELDS + CITATION_FIELDS
+"""Every field the link pass and its pre-flight handle: the machinery sites' test."""
+
 
 def _edits_of(graph):
     return list(graph.get("edits") or [])
