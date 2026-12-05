@@ -735,9 +735,28 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     the dialog and cancels -- echoing back the name the model supplied would
     defeat the only check there is.
 
-    ⚠️ **One O(1) lookup per requested node, plus a birth date for a person.**
-    R8's accepted risk 4 caps what a single ``idle_add`` callback may do; a
-    document names a handful of people, not a tree's worth.
+    ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
+    one ``idle_add`` callback may do). One keyed lookup per requested node, per
+    edit target and per event a link edit names. Beyond those, every read walks a
+    record **the graph names**, and none walks the tree:
+
+    - a person's birth event; an event's place; a family's parents, each
+      parent's birth event, and one read per child (``_display_of``);
+    - one read per child of a family named by ``gramps_id`` (``_children_of``);
+    - every event of a person the proposal adds an event to, and each one's
+      place (``_prior_events_of``);
+    - each attached citation's targets' citation-handle lists, membership only
+      (``_already_cited``);
+    - for #328, one read per citation held by each existing record that a NEW
+      citation of an existing source is attached to. **Each such record is
+      walked once per call, however many new citations reach it**
+      (``_already_sourced``);
+    - for an edit, its target's own lists and, for an event, the records
+      referring to it (``_edit_states`` and the helpers it calls).
+
+    A document names a handful of records, but **one record can hold hundreds of
+    citations or events, so the cost scales with the records named, not with the
+    document's length.**
 
     A node that does not resolve comes back with ``found=False`` rather than
     raising, so the caller can refuse the **whole batch** naming every missing
@@ -1753,10 +1772,42 @@ def _already_sourced(
     ⚠️ The read is the one ``list_citations`` makes: the target's own handle
     list, each citation fetched through ``_public``, its source compared by
     handle. Nothing ungated is read.
+
+    ⚠️ **One list read and one fetch per citation of each existing target, once
+    per call**, on the main thread, however many new citations reach that
+    target. R8's accepted risk 4 caps per-callback work; a record can hold
+    hundreds of citations, so this scales with the records the graph names.
     """
     by_local = {node.local_id: node for node in found if node.found}
     fallback = parsed.source.get("id") if parsed.source else None
     entries: list[document.SourceAlreadyCited] = []
+    # ⭐ **Each target walked ONCE per call** (/code-review r1): target handle ->
+    # {source handle -> its PUBLIC citation IDs, in the target's list order}.
+    # ``None`` records a list that could not be read, so it gives no entry and
+    # is not read again for the next new citation. Never returned or logged.
+    index: dict[typing.Any, dict[typing.Any, tuple[str, ...]] | None] = {}
+
+    def cited_by(record: typing.Any) -> dict[typing.Any, tuple[str, ...]] | None:
+        by_source: dict[typing.Any, list[str]] = {}
+        named: set[typing.Any] = set()
+        try:
+            for handle in record.get_citation_list():
+                if handle in named:
+                    continue
+                named.add(handle)
+                # ⛔ A private citation is skipped here: never named, never counted.
+                other = _public(database.get_citation_from_handle(handle))
+                if other is None:
+                    continue
+                by_source.setdefault(other.get_reference_handle(), []).append(
+                    str(other.get_gramps_id())
+                )
+        except Exception:
+            # ⚠️ An unreadable list is NOT reported: an absent warning makes no
+            # claim, and a guessed one would be a claim about the tree.
+            return None
+        return {source: tuple(ids) for source, ids in by_source.items()}
+
     for citation in parsed.citations:
         if citation.get("gramps_id"):
             continue
@@ -1778,23 +1829,15 @@ def _already_sourced(
             try:
                 record = gated[target]
                 target_handle = record.get_handle()
-                if target_handle in seen:
-                    continue
-                seen.add(target_handle)
-                through: list[str] = []
-                named: set[typing.Any] = set()
-                for handle in record.get_citation_list():
-                    if handle in named:
-                        continue
-                    other = _public(database.get_citation_from_handle(handle))
-                    if other is None or other.get_reference_handle() != source_handle:
-                        continue
-                    named.add(handle)
-                    through.append(str(other.get_gramps_id()))
             except Exception:
-                # ⚠️ An unreadable list is NOT reported: an absent warning makes no
-                # claim, and a guessed one would be a claim about the tree.
                 continue
+            if target_handle in seen:
+                continue
+            seen.add(target_handle)
+            if target_handle not in index:
+                index[target_handle] = cited_by(record)
+            held_by_source = index[target_handle]
+            through = held_by_source.get(source_handle, ()) if held_by_source else ()
             if through:
                 entries.append(
                     document.SourceAlreadyCited(
@@ -1802,7 +1845,7 @@ def _already_sourced(
                         source=source_node.gramps_id,
                         kind=held.kind,
                         target=held.gramps_id,
-                        through=tuple(through),
+                        through=through,
                     )
                 )
     return tuple(entries)
