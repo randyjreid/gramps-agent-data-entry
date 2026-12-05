@@ -178,6 +178,14 @@ def test_the_writer_link_fields_are_the_packages() -> None:
     assert tuple(WRITER.LINK_FIELDS) == tuple(document.LINK_FIELDS)
 
 
+def test_the_writer_citation_fields_are_the_packages() -> None:
+    """G4 PR 3: the sibling table's copy, bound beside ``LINK_FIELDS``' own."""
+    assert tuple(WRITER.CITATION_FIELDS) == tuple(document.CITATION_FIELDS)
+    assert tuple(WRITER._ALL_LINK_FIELDS) == tuple(document.LINK_FIELDS) + tuple(
+        document.CITATION_FIELDS
+    )
+
+
 def test_the_writer_digest_agrees_with_the_accessors() -> None:
     log = Log()
     tree = world(log)

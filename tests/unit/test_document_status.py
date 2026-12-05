@@ -466,3 +466,53 @@ def test_g4_a_state_that_is_not_a_write_carries_no_deleted_key(tmp_path: Path) -
     _store(tree, ".claimed.json")
     _ended(state, state="refused", reason="stale")
     assert "deleted" not in tools.document_status(ID)
+
+
+# ---------------------------------------------------------------------------
+# G4 PR 3 (OQ-C, the ruling extended): ``deleted.citations`` unchecked;
+# ``edited.places`` through ``/visible`` like every other edited kind.
+# ---------------------------------------------------------------------------
+
+
+def _merged(tmp_path: Path, host: Host | None) -> Any:
+    tools, tree, state = _tools(tmp_path, host)
+    _store(tree, ".claimed.json")
+    _journal(
+        tree,
+        created={},
+        attached_to_existing={"families": ["F9001"], "citations": ["C9001"]},
+        edited_existing={"families": ["F9001"], "places": ["P9001"]},
+        deleted_existing={"citations": ["C9002"]},
+        commits=3,
+    )
+    _ended(
+        state,
+        state="written",
+        journal=f"20261205T000000Z-abcd1234-{ID}-document",
+        journal_completed=True,
+        tree=str(tree),
+    )
+    return tools
+
+
+def test_pr3_deleted_citations_are_listed_unchecked_and_edited_places_are_checked(
+    tmp_path: Path,
+) -> None:
+    asked: list[dict[str, Any]] = []
+
+    def visible(body: dict[str, Any]) -> dict[str, Any]:
+        asked.append(body["ids"])
+        return {"ok": True, "ids": {"family": ["F9001"], "citation": ["C9001"]}}
+
+    host = Host(**{"/document/progress": {"ok": True, "progress": None}, "/visible": visible})
+    answer = _merged(tmp_path, host).document_status(ID)
+    assert answer["state"] == "written"
+    assert answer["deleted"] == {"citations": ["C9002"]}
+    # ⛔ P9001 went through /visible and the open tree did not answer it: dropped.
+    assert answer["edited"] == {"families": ["F9001"]}
+    assert any("P9001" in (ids.get("place") or []) for ids in asked)
+    assert all("C9002" not in (ids.get("citation") or []) for ids in asked)
+
+
+def test_pr3_deleted_citations_are_listed_even_with_no_check(tmp_path: Path) -> None:
+    assert _merged(tmp_path, None).document_status(ID)["deleted"] == {"citations": ["C9002"]}
