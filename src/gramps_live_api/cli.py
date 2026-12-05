@@ -352,6 +352,9 @@ HOST_MODULES = (
     # ⚠️ The name-type table, for the same reason: ``host.document`` validates
     # an added or removed alternate name's ``type`` against it (plan C2).
     "core._name_types",
+    # ⚠️ The event slot-name table, for the same reason: ``host.accessor`` reads
+    # it to say whether a shared Birth or Death fills a slot (G4 PR 1).
+    "core._event_slot_names",
     # ⚠️ **The render guard and the committed table it reads.**
     # ``host.document`` refuses the approval text at its rendering seam, so a
     # package missing either of these starts no host -- and the one it would
