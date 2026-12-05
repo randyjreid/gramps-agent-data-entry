@@ -990,12 +990,14 @@ def _deleted_events_not_attached_or_refuse(graph, edits):
     }
     if not deleted:
         return
+    # ⛔ ``_existing``'s own key (Codex r2): ``str(gramps_id)`` when truthy,
+    # because that is the record ``_existing`` would attach to.
     for spec in graph.get("events") or []:
         gramps_id = spec.get("gramps_id")
-        if isinstance(gramps_id, str) and gramps_id in deleted:
+        if gramps_id and str(gramps_id) in deleted:
             raise ValueError(
                 f"event {spec.get('id')!r} names {gramps_id}, which the edit "
-                f"{deleted[gramps_id]!r} deletes. Nothing has been written."
+                f"{deleted[str(gramps_id)]!r} deletes. Nothing has been written."
             )
 
 

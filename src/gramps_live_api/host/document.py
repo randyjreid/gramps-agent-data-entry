@@ -1998,12 +1998,17 @@ def _check_links(
                 f"the edit {local!r} deletes {gramps_id}, which the edit "
                 f"{changed[gramps_id]!r} changes. Leave one of them out."
             )
+    # ⛔ **The writer's own key** (G4 PR 1, Codex r2): ``_existing`` looks a node
+    # up by ``str(gramps_id)`` when it is truthy, and creates the node when it is
+    # not. ``parse`` accepts a non-string ``gramps_id`` on a node, so comparing
+    # only strings let an int 8001 reach a deleted "8001". The writer's twin
+    # uses the same rule, bound by test.
     for event in events:
         named = event.get("gramps_id")
-        if isinstance(named, str) and named in deleted:
+        if named and str(named) in deleted:
             raise GraphInvalid(
                 f"event {event.get('id')!r} names {named}, which the edit "
-                f"{deleted[named]!r} deletes. A record being deleted cannot also be "
+                f"{deleted[str(named)]!r} deletes. A record being deleted cannot also be "
                 "attached to; leave one of them out."
             )
 

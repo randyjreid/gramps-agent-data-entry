@@ -519,3 +519,55 @@ def test_codex_r1_an_unparsed_attachment_to_a_deleted_event_is_refused_before_th
         WRITER.write(DbState(tree), graph)
     assert "'e1'" in str(refused.value) and "'d1'" in str(refused.value)
     assert log.calls == [] and snapshot(tree) == before
+
+
+def test_codex_r2_an_unparsed_numeric_node_id_is_refused_before_the_txn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reviewer's numeric case, handed to the writer without ``parse``."""
+    log = Log()
+    tree = world(log)
+    tree.events["H_E9"] = LinkEvent("H_E9", "8001", log=log)
+    graph = dict(
+        events=[dict(id="e1", gramps_id=8001)],
+        citations=[dict(id="c1", gramps_id="C8001", attach_to=["e1"])],
+        edits=[delete(tree, gramps_id="8001")],
+    )
+    install_link_gramps(monkeypatch, log)
+    before = snapshot(tree)
+    log.calls.clear()
+    with pytest.raises(ValueError) as refused:
+        WRITER.write(DbState(tree), graph)
+    assert "'e1'" in str(refused.value) and "'d1'" in str(refused.value)
+    assert log.calls == [] and snapshot(tree) == before
+
+
+class _AskedFor:
+    """A database that records the Gramps ID ``_existing`` looks an event up by."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def get_event_from_gramps_id(self, gramps_id: str) -> Any:
+        self.asked.append(gramps_id)
+        return LinkEvent("H_X", gramps_id)
+
+
+@pytest.mark.parametrize("node_id", [8001, 8001.0, True, False, 0, None, "8001", [8001], "E8001"])
+def test_codex_r2_the_writer_twin_refuses_exactly_what_existing_would_look_up(
+    node_id: Any,
+) -> None:
+    """⛔ The binding: the guard's key IS ``_existing``'s key, for every probed value."""
+    database = _AskedFor()
+    WRITER._existing(database, "event", dict(id="e1", gramps_id=node_id))
+    looked_up = database.asked
+    for deleted in ("8001", "8001.0", "True", "False", "0", "None", "[8001]", "E8001"):
+        edits = [dict(id="d1", gramps_id=deleted, field="delete_event")]
+        graph = dict(events=[dict(id="e1", gramps_id=node_id)], edits=edits)
+        refuses = True
+        try:
+            WRITER._deleted_events_not_attached_or_refuse(graph, edits)
+            refuses = False
+        except ValueError:
+            pass
+        assert refuses == (looked_up == [deleted]), (node_id, deleted, looked_up)

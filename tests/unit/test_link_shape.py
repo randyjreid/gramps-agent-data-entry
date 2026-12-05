@@ -296,3 +296,41 @@ def test_an_event_node_naming_a_different_event_is_not_refused_by_the_delete() -
         edits=[remove(), delete()],
     )
     document.parse(body)
+
+
+# ---------------------------------------------------------------------------
+# Codex r2: the guard compares the WRITER's key, ``str(gramps_id)`` when truthy
+# ---------------------------------------------------------------------------
+
+
+def test_codex_r2_a_numeric_node_id_naming_a_deleted_event_is_refused() -> None:
+    """The reviewer's case: an int 8001 on the node, the string "8001" deleted."""
+    body = dict(
+        events=[dict(id="e1", gramps_id=8001)],
+        notes=[dict(text="An invented note.", attach_to=["e1"])],
+        edits=[delete(gramps_id="8001")],
+    )
+    message = refused(body)
+    assert "'e1'" in message and "'d1'" in message and "8001" in message
+
+
+@pytest.mark.parametrize(
+    ("node_id", "deleted_id"), [(8001, "8001"), (8001.0, "8001.0"), (True, "True")]
+)
+def test_codex_r2_each_probed_value_the_writer_would_look_up_is_refused(
+    node_id: Any, deleted_id: str
+) -> None:
+    body = dict(events=[dict(id="e1", gramps_id=node_id)], edits=[delete(gramps_id=deleted_id)])
+    assert "'d1'" in refused(body)
+
+
+@pytest.mark.parametrize(("node_id", "deleted_id"), [(False, "False"), (0, "0"), (None, "None")])
+def test_codex_r2_a_falsy_node_id_is_created_so_it_is_not_refused(
+    node_id: Any, deleted_id: str
+) -> None:
+    """The writer CREATES a node whose ``gramps_id`` is falsy: nothing attaches to the delete."""
+    body = dict(
+        events=[dict(id="e1", gramps_id=node_id, type="Census")],
+        edits=[delete(gramps_id=deleted_id)],
+    )
+    document.parse(body)
