@@ -506,6 +506,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                     "source": entry.source,
                     "kind": entry.kind,
                     "target": entry.target,
+                    "target_local": entry.target_local,
                     "through": list(entry.through),
                 }
                 for entry in resolution.already_sourced

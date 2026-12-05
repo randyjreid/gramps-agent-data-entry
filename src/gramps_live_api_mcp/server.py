@@ -1184,17 +1184,27 @@ class Tools:
         warned = answer.get("already_sourced")
         if isinstance(warned, list):
             for row in warned:
-                through = row.get("through") if isinstance(row, dict) else None
-                if isinstance(row, dict) and isinstance(through, list) and through:
-                    sourced.append(
-                        document.SourceAlreadyCited(
-                            citation=str(row.get("citation")),
-                            source=str(row.get("source")),
-                            kind=str(row.get("kind")),
-                            target=str(row.get("target")),
-                            through=tuple(str(x) for x in through),
-                        )
+                if not isinstance(row, dict):
+                    continue
+                through = row.get("through")
+                local = row.get("target_local")
+                # ⛔ An entry without the local id is SKIPPED: rendering the
+                # drop advice from a missing key would name 'None', a value that
+                # is not in attach_to (PR #340 review).
+                if not (isinstance(through, list) and through):
+                    continue
+                if not (isinstance(local, str) and local):
+                    continue
+                sourced.append(
+                    document.SourceAlreadyCited(
+                        citation=str(row.get("citation")),
+                        source=str(row.get("source")),
+                        kind=str(row.get("kind")),
+                        target=str(row.get("target")),
+                        target_local=local,
+                        through=tuple(str(x) for x in through),
                     )
+                )
         return missing, pairs, unappliable, matched, sourced
 
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:

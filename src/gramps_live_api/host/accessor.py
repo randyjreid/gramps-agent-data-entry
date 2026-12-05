@@ -1997,6 +1997,8 @@ def _already_sourced(
                         source=source_node.gramps_id,
                         kind=held.kind,
                         target=held.gramps_id,
+                        # ⭐ The ``attach_to`` entry itself: what the agent drops.
+                        target_local=str(target),
                         through=through,
                     )
                 )

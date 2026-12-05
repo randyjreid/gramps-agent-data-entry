@@ -285,7 +285,12 @@ def _tree(family: _Record) -> _Tree:
 
 
 ENTRY = document.SourceAlreadyCited(
-    citation="c", source="S0002", kind="family", target="F0003", through=("C0004",)
+    citation="c",
+    source="S0002",
+    kind="family",
+    target="F0003",
+    target_local="f",
+    through=("C0004",),
 )
 
 
@@ -387,10 +392,26 @@ def test_W_text_the_warning_is_the_plans_one_ascii_sentence() -> None:
     assert text == (
         "family F0003 already cites source S0002 through C0004. Citation c adds "
         "another citation of that source to it. If it records the same thing, drop "
-        "F0003 from c's attach_to; list_citations shows what F0003 already cites. "
+        "'f' from c's attach_to; list_citations shows what F0003 already cites. "
         "A different page or image can be a real second citation."
     )
     assert text.isascii()
+
+
+def test_W_text_the_drop_advice_names_the_local_id_attach_to_holds() -> None:
+    """PR #340 review: ``attach_to`` holds LOCAL ids, so that is what to drop."""
+    graph = _trigger(source="s")
+    (entry,) = _resolve(_tree(_family("H_C4")), graph).already_sourced
+
+    text = document.source_already_cited_warning(entry)
+
+    assert entry.target_local == "f"
+    assert entry.target_local in graph["citations"][0]["attach_to"]
+    assert "drop 'f' from c's attach_to" in text, text
+    assert "drop F0003" not in text and "drop 'F0003'" not in text, text
+    # The Gramps ID still names the record and the list_citations advice.
+    assert text.startswith("family F0003 already cites"), text
+    assert "list_citations shows what F0003 already cites" in text, text
 
 
 # ---------------------------------------------------------------------------
@@ -433,13 +454,25 @@ def test_W_render_dialog_the_fact_is_stated_under_the_record_and_nowhere_else() 
 
 def test_W_render_dialog_two_citations_of_one_source_state_the_fact_once() -> None:
     second = document.SourceAlreadyCited(
-        citation="d", source="S0002", kind="family", target="F0003", through=("C0004",)
+        citation="d",
+        source="S0002",
+        kind="family",
+        target="F0003",
+        target_local="f",
+        through=("C0004",),
     )
 
     assert _dialog((ENTRY, second)).count(FACT) == 1
 
 
-WIRE_ENTRY = dict(citation="c", source="S0002", kind="family", target="F0003", through=["C0004"])
+WIRE_ENTRY = dict(
+    citation="c",
+    source="S0002",
+    kind="family",
+    target="F0003",
+    target_local="f",
+    through=["C0004"],
+)
 
 
 @pytest.mark.parametrize("entries", [(ENTRY,), ()], ids=["W-wire-present", "W-wire-absent"])
@@ -510,6 +543,18 @@ def test_W_propose_absent_no_warnings_key_without_one(
 
     assert "warnings" not in reply, reply
     assert set(reply) == {"proposal_id", "summary", "preview"}, reply
+
+
+def test_W_propose_an_entry_without_its_local_id_gives_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """⛔ Without ``target_local`` the drop advice cannot be given truthfully."""
+    partial = {key: value for key, value in WIRE_ENTRY.items() if key != "target_local"}
+    answer = dict(ok=True, missing=[], already_cited=[], already_sourced=[partial])
+
+    _tools, reply = _propose_with(tmp_path, monkeypatch, answer)
+
+    assert "warnings" not in reply, reply
 
 
 # ---------------------------------------------------------------------------

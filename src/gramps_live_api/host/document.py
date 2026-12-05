@@ -703,7 +703,15 @@ class SourceAlreadyCited:
     """The target's kind: ``person``, ``place``, ``event`` or ``family``."""
 
     target: str
-    """The target's Gramps ID."""
+    """The target's Gramps ID, naming the record."""
+
+    target_local: str
+    """The target's LOCAL id, as the citation's ``attach_to`` spells it.
+
+    ⛔ **This is what the drop advice names** (PR #340 review): ``attach_to``
+    holds local ids, so telling the agent to drop a Gramps ID asked it to remove
+    a value that is not there. No default, so a construction that omits it
+    fails rather than rendering an empty instruction."""
 
     through: tuple[str, ...]
     """The target's PUBLIC citations of that source, by Gramps ID, each once, in
@@ -894,12 +902,15 @@ def source_already_cited_warning(entry: SourceAlreadyCited) -> str:
     own local id and public Gramps IDs.
     """
     target = entry.target
+    # ⛔ The value to DROP is the local id ``attach_to`` holds, quoted as a
+    # literal; the record is named by its Gramps ID everywhere else.
     return (
         f"{entry.kind} {target} already cites source {entry.source} through "
         f"{', '.join(entry.through)}. Citation {entry.citation} adds another citation "
-        f"of that source to it. If it records the same thing, drop {target} from "
-        f"{entry.citation}'s attach_to; list_citations shows what {target} already "
-        "cites. A different page or image can be a real second citation."
+        f"of that source to it. If it records the same thing, drop "
+        f"'{entry.target_local}' from {entry.citation}'s attach_to; list_citations "
+        f"shows what {target} already cites. A different page or image can be a real "
+        "second citation."
     )
 
 
