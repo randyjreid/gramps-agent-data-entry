@@ -758,8 +758,8 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
       or deleted event, every record referring to it (backlinks), each with its
       event list and, where it is shown, its display as above; for a deleted
       event, its own citations, notes and place; for a removed name, a removed
-      event reference or a child link, the citations and notes on it; and for a
-      child link, the child's parent-family list.
+      event reference or a removed child link, the citations and notes on it;
+      and for a removed child link, the child's parent-family list.
 
     A document names a handful of records, but **one record can hold hundreds of
     citations or events, so the cost scales with the records named, not with the
