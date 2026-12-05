@@ -315,18 +315,55 @@ def find_people(term: str) -> reads.Found:
 
 @mainthread.on_main_thread
 def find_place(term: str) -> reads.Found:
-    """Places whose name contains ``term``. Five Unterensingen variants already exist."""
+    """Places whose name, title or ``hierarchy`` contains ``term`` (plan M8).
+
+    Five Unterensingen variants already exist. ⭐ **The enclosing chain is matched
+    too**, so a county created under an existing state is found by the state's
+    text, and a row whose chain is not empty carries it as ``hierarchy``.
+
+    ⚠️ **A deliberate deviation from keyed lookups, and it adds no database
+    reads.** The walk below already visits every place once; it builds an index
+    of PUBLIC places only, each mapped to its name, its Gramps ID and the handle
+    from ``_first_ref``, and every chain is assembled from that index. A private
+    place is never in it, so a private enclosing place ends the chain exactly as
+    on ``read_record``'s keyed path, and its name is neither shown nor matched.
+
+    ⛔ **Own-name matches come first** (``/code-review`` round 1). A row whose
+    name or title holds the term goes before a row that matched only on its
+    chain, each group in walk order, and ``reads.bound`` caps the joined list.
+    So the first ``min(RESULT_CAP, own-name matches)`` rows are exactly the rows
+    this read returned before the chain was matched: a village's spelling
+    variants are never withheld behind the churches and farms inside it.
+    ``matched`` still counts every public match of both kinds.
+    """
     wanted = reads.require_term(term)
     if _DBSTATE is None:
         return reads.Found()
     database = _DBSTATE.db
-    rows = []
+    index: dict[str, tuple[str, str, str | None]] = {}
+    walked: list[tuple[bool, str, str, str, str]] = []
     for place in database.iter_places():
+        handle = str(place.get_handle())
+        public = _public(place) is not None
+        if public:
+            index[handle] = (_place_label(place), str(place.get_gramps_id()), _first_ref(place))
         name = place.get_name().get_value() or place.get_title() or ""
-        if not reads.matches_term(wanted, name, place.get_title()):
+        walked.append((public, handle, str(place.get_gramps_id()), name, place.get_title()))
+    named: list[tuple[bool, reads.Match]] = []
+    enclosed: list[tuple[bool, reads.Match]] = []
+    for public, handle, gramps_id, name, title in walked:
+        hierarchy = ""
+        if public:
+            label, _gramps_id, start = index[handle]
+            hierarchy, _enclosed_by = _chain_text(label, handle, start, index.get)
+        by_name = reads.matches_term(wanted, name, title)
+        if not by_name and not reads.matches_term(wanted, hierarchy):
             continue
-        rows.append((bool(place.get_privacy()), reads.Match(place.get_gramps_id(), name)))
-    return reads.bound(rows)
+        detail: dict[str, str | int | bool | reads.Found] = (
+            {"hierarchy": hierarchy} if hierarchy else {}
+        )
+        (named if by_name else enclosed).append((not public, reads.Match(gramps_id, name, detail)))
+    return reads.bound(named + enclosed)
 
 
 @mainthread.on_main_thread
@@ -2467,6 +2504,18 @@ def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record
             display=display,
             detail={"text_sha256": _note_digest(obj)},
         )
+    if kind == "place":
+        # ⭐ Plan M8: the enclosing chain, BESIDE the display, which is unchanged
+        # because the approval preview's identity check reads it. A place with no
+        # public enclosing place carries nothing, so its answer is today's bytes.
+        hierarchy, enclosed_by = _keyed_hierarchy(database, obj)
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            detail={"hierarchy": hierarchy, "enclosed_by": enclosed_by} if hierarchy else {},
+        )
     return reads.Record(found=True, kind=kind, gramps_id=gramps_id, display=display)
 
 
@@ -2556,6 +2605,109 @@ def _place_name(place: typing.Any) -> str:
     if place is None:
         return ""
     return str(place.get_name().get_value() or place.get_title() or "")
+
+
+def _place_label(place: typing.Any) -> str:
+    """One step of a ``hierarchy``: the stored name, as ``_display_of`` shows a place.
+
+    ⛔ **Stored text only, joined by a literal ``", "``** -- no ``PlaceType``, no
+    ``glocale``, no ``config`` and no ``PlaceDisplay``, whose output follows the
+    owner's place-format preferences and the UI language (#294).
+    """
+    return str(place.get_name().get_value() or place.get_title() or "(unnamed place)")
+
+
+def _first_ref(place: typing.Any) -> str | None:
+    """The handle of a place's FIRST enclosing place, or ``None`` (plan M8, R1-1).
+
+    ⚠️ **Only the first ``PlaceRef``, in list order, ignoring its date.** Gramps'
+    own displayer takes the first ref that is undated or whose date matches the
+    place's latest name; every ref this project writes is undated. A second ref
+    is never a fallback: falling back past a hidden step would show a place the
+    first link was not to.
+
+    ⛔ **The reference is gated before its ``.ref`` is read.** In Gramps 6.0.8 a
+    ``PlaceRef`` carries no privacy flag, so ``_public`` hands it back unchanged
+    today. It is kept because it costs nothing, it keeps *every reference
+    dereference is gated* true by construction, and a later Gramps that gives the
+    ref a flag ends the chain there with no change here.
+    """
+    refs = place.get_placeref_list()
+    if not refs:
+        return None
+    ref = refs[0]
+    if _public(ref) is None:
+        return None
+    return str(ref.ref) if ref.ref else None
+
+
+def _chain_text(
+    own: str,
+    own_handle: str,
+    start: str | None,
+    step: typing.Callable[[str], tuple[str, str, str | None] | None],
+) -> tuple[str, str]:
+    """``(hierarchy, enclosed_by)`` for one place, or ``("", "")`` when nothing encloses it.
+
+    ⭐ **The one routine that builds the text**, for both ``read_record`` and
+    ``find_place``. ``step(handle)`` answers ``(name, gramps_id, next handle)`` for
+    a PUBLIC place, or ``None`` for one that is absent or private -- and ``None``
+    ends the chain. It never skips past a hidden step to a public place above it.
+
+    ⛔ **Bounded twice.** A visited set ends a self-loop or a longer loop at the
+    repeat, and ``reads.PLACE_CHAIN_MAX`` caps the names; when another public
+    place exists past the cap the text ends with ``, ...``.
+
+    ⛔ **No marker for a private enclosing place** (owner's ruling, 4 Dec 2026): a
+    place answer must not say a private place is linked, so a place whose only
+    parent is private answers exactly like a flat one.
+    """
+    names = [own]
+    enclosed_by = ""
+    visited = {own_handle}
+    handle = start
+    while handle and handle not in visited:
+        found = step(handle)
+        if found is None:
+            break
+        if len(names) >= reads.PLACE_CHAIN_MAX:
+            names.append("...")
+            break
+        visited.add(handle)
+        name, gramps_id, handle = found
+        if not enclosed_by:
+            enclosed_by = gramps_id
+        names.append(name)
+    if len(names) == 1:
+        return "", ""
+    return ", ".join(names), enclosed_by
+
+
+def _keyed_hierarchy(database: typing.Any, place: typing.Any) -> tuple[str, str]:
+    """``(hierarchy, enclosed_by)`` for one PUBLIC place, by keyed lookups only.
+
+    Each enclosing place is fetched through ``_public``, its handle from the
+    gated ``_first_ref``, so a private one ends the chain silently.
+
+    ⚠️ **A missing place ends the chain too, and it does not return ``None``.**
+    Gramps 6.0.8's ``get_place_from_handle`` RAISES ``HandleError`` for a handle
+    no longer in the tree. Caught around the fetch alone, as ``_by_gramps_id``
+    treats a failed keyed read as absent; the reads after it stay outside the
+    ``try``, so nothing else is swallowed. ``find_place`` meets the same handle
+    as a miss in its index, so the two paths agree.
+    """
+
+    def step(handle: str) -> tuple[str, str, str | None] | None:
+        try:
+            held = database.get_place_from_handle(handle)
+        except Exception:  # Gramps raises HandleError for a handle no longer in the tree
+            return None
+        above = _public(held)
+        if above is None:
+            return None
+        return _place_label(above), str(above.get_gramps_id()), _first_ref(above)
+
+    return _chain_text(_place_label(place), str(place.get_handle()), _first_ref(place), step)
 
 
 def _event_detail(database: typing.Any, event: typing.Any) -> dict[str, str | int | bool]:
