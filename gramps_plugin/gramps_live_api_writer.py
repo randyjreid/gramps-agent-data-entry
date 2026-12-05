@@ -1005,6 +1005,42 @@ def _deleted_events_not_attached_or_refuse(graph, edits):
             )
 
 
+VITAL_SLOT_NAMES = (("BIRTH", "birth"), ("DEATH", "death"), ("_DEFAULT", "birth"))
+"""The ``EventType`` names that fill a birth or death slot: a copy of the package's
+frozen ``_event_slot_names`` table, bound by ``tests/unit/test_link_writer.py``,
+because this file may not import the package."""
+
+
+def _slot_names_or_refuse(graph, event_type_class):
+    """⛔ The name-type check's twin for slots (G4 PR 1, /code-review r2). Before ``DbTxn``.
+
+    Scoped to a graph with a ``share_event``: the dialog's slot claim for a share
+    rests on the frozen names, so the RUNNING ``EventType``'s upper-case integer
+    names equal to ``BIRTH`` or ``DEATH`` must be exactly them.
+    """
+    if not any(edit.get("field") == SHARE_EVENT for edit in _edits_of(graph)):
+        return
+    slots = {}
+    try:
+        slots[event_type_class.BIRTH] = "birth"
+        slots[event_type_class.DEATH] = "death"
+        running = set()
+        for name in dir(event_type_class):
+            value = getattr(event_type_class, name, None)
+            if name != name.upper() or isinstance(value, bool) or not isinstance(value, int):
+                continue
+            if value in slots:
+                running.add((name, slots[value]))
+    except Exception:
+        running = None
+    if running != set(VITAL_SLOT_NAMES):
+        raise ValueError(
+            "this Gramps no longer declares the event types that fill a birth or death "
+            "slot the way this tool was built against. Nothing has been written, and the "
+            "whole document was refused."
+        )
+
+
 def _shared_role_shown(role):
     """``document.share_role_shown``'s twin: what the dialog showed, for the journal."""
     return str(role or "").strip() or "Primary"
@@ -1434,6 +1470,10 @@ def write(dbstate, graph):
         _name_types_or_refuse(graph, NameType)
         edit_befores(dbstate, graph)
         _deleted_events_not_attached_or_refuse(graph, edits)
+        if any(edit.get("field") == SHARE_EVENT for edit in edits):
+            from gramps.gen.lib import EventType
+
+            _slot_names_or_refuse(graph, EventType)
     applied = []
     pending_names = []
     edited_people = []

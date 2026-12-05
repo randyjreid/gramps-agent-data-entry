@@ -93,6 +93,12 @@ class FakeEventType:
 for _attribute, _value in EVENT_TYPES.items():
     setattr(FakeEventType, _attribute, _value)
 
+# ⭐ The aliases Gramps 6.0.8's real ``EventType`` carries (measured, G4 PR 1
+# /code-review r2): ``_DEFAULT = BIRTH`` and ``_CUSTOM = CUSTOM``. An addition,
+# so the fake resolves ``_default`` the way the real class does.
+FakeEventType._DEFAULT = EVENT_TYPES["BIRTH"]  # type: ignore[attr-defined]
+FakeEventType._CUSTOM = EVENT_TYPES["CUSTOM"]  # type: ignore[attr-defined]
+
 
 class FakeRoleType:
     def __init__(self, value: Any = None) -> None:

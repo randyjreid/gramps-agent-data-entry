@@ -668,3 +668,93 @@ def test_r3_f2_a_note_backlink_refuses_the_delete_in_the_writer(
     message = _refused_before_txn(monkeypatch, log, tree, graph)
     assert message.startswith(accessor._still_in_use("E8001"))
     assert "H_N7" not in message
+
+
+# ---------------------------------------------------------------------------
+# /code-review r2: the slot rule over the DERIVED names, with Gramps' alias
+# ---------------------------------------------------------------------------
+
+from gramps_live_api.core import _event_slot_names  # noqa: E402
+from tests.fixtures.link_edits import FakeEventType  # noqa: E402
+
+_SPELLINGS = sorted(
+    {name for name, _slot in _event_slot_names.VITAL_SLOT_NAMES}
+    | {"_default", "_DEFAULT", " birth ", "_custom", "_CUSTOM", "Birth record", "Census"}
+)
+
+
+@pytest.mark.parametrize("spelling", _SPELLINGS)
+def test_r4_the_created_type_rule_is_the_writers_over_the_derived_names(
+    monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    """⛔ The binding, against a type carrying the real class's aliases (``_DEFAULT``)."""
+    assert FakeEventType._DEFAULT == FakeEventType.BIRTH  # type: ignore[attr-defined]
+    log = Log()
+    tree = world(log)
+    write(
+        monkeypatch,
+        log,
+        tree,
+        dict(
+            people=[dict(id="p", gramps_id="I8002")],
+            events=[dict(id="e", type=spelling, people=["p"])],
+        ),
+    )
+    person = tree.people["H_P2"]
+    written = (
+        "birth"
+        if person.birth_ref_index != -1
+        else ("death" if person.death_ref_index != -1 else "")
+    )
+    assert accessor._created_vital_slot(spelling) == written
+
+
+def test_r4_the_writers_copy_is_the_derived_table() -> None:
+    assert tuple(WRITER.VITAL_SLOT_NAMES) == tuple(_event_slot_names.VITAL_SLOT_NAMES)
+
+
+def test_r4_the_fake_type_carries_exactly_the_derived_names() -> None:
+    """The fake mirrors the real class, so the drift check passes for the right reason."""
+    WRITER._slot_names_or_refuse(dict(edits=[share()]), FakeEventType)
+
+
+class _WithoutTheAlias(FakeEventType):
+    _DEFAULT = FakeEventType.CUSTOM  # type: ignore[attr-defined]
+
+
+class _WithAnotherBirthName(FakeEventType):
+    NATIVITY = FakeEventType.BIRTH  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("drifted", [_WithoutTheAlias, _WithAnotherBirthName])
+def test_r4_a_drifted_event_type_refuses_a_share_before_the_transaction(
+    monkeypatch: pytest.MonkeyPatch, drifted: type
+) -> None:
+    log = Log()
+    tree = world(log)
+    install_link_gramps(monkeypatch, log)
+    import sys
+
+    monkeypatch.setattr(sys.modules["gramps.gen.lib"], "EventType", drifted)
+    stored = document.parse(dict(edits=[share()]), bound=True).as_dict()
+    before = snapshot(tree)
+    log.calls.clear()
+    with pytest.raises(ValueError) as refused:
+        WRITER.write(DbState(tree), stored)
+    assert "birth or death" in str(refused.value)
+    assert log.calls == [] and snapshot(tree) == before
+
+
+def test_r4_a_graph_without_a_share_does_not_check_the_slot_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only share graphs: a removal writes as before even on a drifted class."""
+    log = Log()
+    tree = world(log)
+    install_link_gramps(monkeypatch, log)
+    import sys
+
+    monkeypatch.setattr(sys.modules["gramps.gen.lib"], "EventType", _WithoutTheAlias)
+    stored = document.parse(dict(edits=[remove(tree)]), bound=True).as_dict()
+    WRITER.write(DbState(tree), stored)
+    assert [r.ref for r in tree.people["H_P1"].event_ref_list] == ["H_E2", "H_E3", "H_E4"]

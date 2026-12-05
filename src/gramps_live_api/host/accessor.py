@@ -32,6 +32,7 @@ import re
 import sqlite3
 import typing
 
+from gramps_live_api.core import _event_slot_names
 from gramps_live_api.host import document, log, mainthread, reads, status
 
 # ⚠️ Every import here is a MODULE, including ``typing``. Rule 2 above is
@@ -1320,11 +1321,13 @@ def _created_vital_slot(event_type: typing.Any) -> str:
     """The slot a NEW event of this ``type`` fills, by the writer's ``_event_type`` key.
 
     ⛔ A copy of the writer's rule, bound by test: ``type.strip().upper()`` with
-    spaces as underscores is Gramps' attribute name, and only ``BIRTH`` and
-    ``DEATH`` are slots; anything else is another type or a custom one.
+    spaces as underscores is the ``EventType`` attribute name the writer takes.
+    ⭐ **The names that fill a slot are the FROZEN table's** (G4 PR 1,
+    /code-review r2), derived from Gramps' own source: ``BIRTH``, ``DEATH`` and
+    the alias ``_DEFAULT = BIRTH`` on 6.0.8. Two literal keys missed the alias.
     """
     key = str(event_type or "").strip().upper().replace(" ", "_")
-    return {"BIRTH": "birth", "DEATH": "death"}.get(key, "")
+    return dict(_event_slot_names.VITAL_SLOT_NAMES).get(key, "")
 
 
 def _slot_filled_earlier(

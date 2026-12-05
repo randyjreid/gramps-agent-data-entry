@@ -16,6 +16,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from gramps_live_api.host import accessor, document
 from tests.fixtures.edits import Log
 from tests.fixtures.host import FakeDbState, running_host
@@ -390,3 +392,19 @@ def test_r3_f2_a_note_link_is_not_a_participant_left_on_the_event() -> None:
     tree = note_linked(world(Log()))
     shown = state(resolve(tree, unbound(remove(tree))), "r1")
     assert shown.left_on_event == () and not shown.left_hidden
+
+
+# ---------------------------------------------------------------------------
+# /code-review r2: the created-event slot rule carries Gramps' alias
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("spelling", ["_default", "_DEFAULT", " _default "])
+def test_r4_a_share_after_a_created_default_event_claims_no_slot(spelling: str) -> None:
+    """The reviewer's case: ``_DEFAULT = BIRTH`` in Gramps 6.0.8, so the new event fills it."""
+    graph = dict(
+        people=[dict(id="p", gramps_id="I8002")],
+        events=[dict(id="e", type=spelling, people=["p"])],
+        edits=[share(event="E8002")],
+    )
+    assert resolve_graph(world(Log()), graph).edit_states()["s1"].slot == ""
