@@ -488,6 +488,29 @@ one, leave its attach out: attaching it again is refused.
 - `document_status` reports the records changed under `edited` and the deleted citations under
   `deleted`, listed from the undo record as they are, like deleted events.
 
+### Adding a missing parent to a family: `propose_family_edits`
+
+`propose_family_edits` takes the same `edits` list for one change, and refuses every other edit:
+
+- `add_parent` (`gramps_id`: the family; `person`: a person's Gramps ID; `side`: `father` or
+  `mother`) puts an existing person on a family's empty side, and adds the family **at the end** of
+  that person's own family list (the families they are a parent in), together or not at all.
+- It is refused when that side is not empty, when the person is already the family's other parent
+  or one of its children, or when the person's own family list already holds the family. A side
+  held by someone public is named; a side held by someone marked private, or a person in the
+  family only through a child link marked private, gives a refusal that says only that the edit
+  involves a record you cannot see. A private family or person you named is refused by name.
+- Gender is not checked. The dialog shows the person's recorded gender, the family's other parent,
+  and each child's relationship to the side being added, which this edit does not change. To change
+  one, use `child_relation` through `propose_links`, in a separate proposal. A child link marked
+  private is not named; the dialog says one exists.
+- The edit is bound to the whole family the proposal saw. If anything in it changed since (a child
+  added, a relationship changed, that side filled), or the person has since listed the family,
+  nothing is written. A reorder of the person's other families changes nothing.
+- A proposal with a family edit may not also hold a `families` node, new or existing, so a new
+  family, a child added to a family, or a family event go in a separate proposal.
+- `document_status` reports the family and the person under `edited`.
+
 ## Why `check` refuses a locked tree
 
 > ⚠️ **Why `locked` stops us, when the lock itself forbids nothing.** Gramps' lock is **advisory**: a
