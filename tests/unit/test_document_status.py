@@ -516,3 +516,44 @@ def test_pr3_deleted_citations_are_listed_unchecked_and_edited_places_are_checke
 
 def test_pr3_deleted_citations_are_listed_even_with_no_check(tmp_path: Path) -> None:
     assert _merged(tmp_path, None).document_status(ID)["deleted"] == {"citations": ["C9002"]}
+
+
+# ---------------------------------------------------------------------------
+# M7 PR A: an ``add_parent`` edits a family and a person; both kinds go through
+# ``/visible`` like every other edited kind, and nothing is deleted.
+# ---------------------------------------------------------------------------
+
+
+def test_m7a_an_added_parent_reports_the_family_and_the_person_checked(
+    tmp_path: Path,
+) -> None:
+    tools, tree, state = _tools(
+        tmp_path,
+        Host(
+            **{
+                "/document/progress": {"ok": True, "progress": None},
+                # The person has since been marked private: the host leaves them out.
+                "/visible": lambda body: {"ok": True, "ids": {"family": ["F9001"]}},
+            }
+        ),
+    )
+    _store(tree, ".claimed.json")
+    _journal(
+        tree,
+        created={},
+        attached_to_existing={},
+        edited_existing={"people": ["I9002"], "families": ["F9001"]},
+        commits=2,
+    )
+    _ended(
+        state,
+        state="written",
+        journal=f"20261205T000000Z-abcd1234-{ID}-document",
+        journal_completed=True,
+        tree=str(tree),
+    )
+    answer = tools.document_status(ID)
+    assert answer["state"] == "written"
+    assert answer["edited"] == {"families": ["F9001"]}
+    assert "I9002" not in json.dumps(answer)
+    assert "deleted" not in answer

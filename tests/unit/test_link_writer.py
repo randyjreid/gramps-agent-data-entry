@@ -186,6 +186,16 @@ def test_the_writer_citation_fields_are_the_packages() -> None:
     )
 
 
+def test_the_writer_family_fields_are_the_packages() -> None:
+    """M7 PR A: the fourth table's copy, and the link pass's whole set beside it."""
+    assert tuple(WRITER.FAMILY_FIELDS) == tuple(document.FAMILY_FIELDS)
+    assert tuple(WRITER._LINK_PASS_FIELDS) == (
+        tuple(document.LINK_FIELDS)
+        + tuple(document.CITATION_FIELDS)
+        + tuple(document.FAMILY_FIELDS)
+    )
+
+
 def test_the_writer_digest_agrees_with_the_accessors() -> None:
     log = Log()
     tree = world(log)
