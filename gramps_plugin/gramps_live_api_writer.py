@@ -1157,7 +1157,7 @@ def _apply_child_edits(database, trans, links):
 
     applied = []
     families = []
-    children = {}
+    kids_by_id = {}
     attributes = _child_relation_attributes()
     m6 = [edit for edit in links if edit.get("field") in (REMOVE_CHILD, CHILD_RELATION)]
     for family_id in dict.fromkeys(str(edit.get("gramps_id")) for edit in m6):
@@ -1200,9 +1200,9 @@ def _apply_child_edits(database, trans, links):
         removals = []
         for edit in (e for e in mine if e.get("field") == REMOVE_CHILD):
             child_id = str(edit.get("child"))
-            if child_id not in children:
-                children[child_id] = database.get_person_from_gramps_id(child_id)
-            child = children[child_id]
+            if child_id not in kids_by_id:
+                kids_by_id[child_id] = database.get_person_from_gramps_id(child_id)
+            child = kids_by_id[child_id]
             where = f"edit {edit.get('id')!r} (remove_child on {family_id})"
             index = _bound_child_index(
                 list(family.get_child_ref_list()), child.get_handle(), edit, where
@@ -1211,7 +1211,7 @@ def _apply_child_edits(database, trans, links):
         for index, edit, child_id, where in sorted(
             removals, key=lambda item: item[0], reverse=True
         ):
-            child = children[child_id]
+            child = kids_by_id[child_id]
             position = _family_position(child, family.get_handle(), where)
             refs = list(family.get_child_ref_list())
             gone = refs.pop(index)
@@ -1231,9 +1231,9 @@ def _apply_child_edits(database, trans, links):
             )
         database.commit_family(family, trans)
         families.append(family_id)
-    for child in children.values():
+    for child in kids_by_id.values():
         database.commit_person(child, trans)
-    return applied, families, list(children)
+    return applied, families, list(kids_by_id)
 
 
 def _deleted_events_not_attached_or_refuse(graph, edits):
@@ -1416,9 +1416,9 @@ def _apply_link_edits(database, trans, edits):
     # ⭐ PR 2 (M6): child links, after the event references and before deletes.
     families = []
     if any(edit.get("field") in (REMOVE_CHILD, CHILD_RELATION) for edit in links):
-        more, families, children = _apply_child_edits(database, trans, links)
+        more, families, removed_kids = _apply_child_edits(database, trans, links)
         applied.extend(more)
-        people.extend(children)
+        people.extend(removed_kids)
     for edit in (e for e in links if e.get("field") == DELETE_EVENT):
         gramps_id = str(edit.get("gramps_id"))
         event = database.get_event_from_gramps_id(gramps_id)
