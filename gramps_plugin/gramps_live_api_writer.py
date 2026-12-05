@@ -938,6 +938,8 @@ def _link_edit_before(database, edit, edits):
     local, gramps_id, field = edit.get("id"), str(edit.get("gramps_id")), edit.get("field")
     where = f"edit {local!r} ({field} on {gramps_id})"
     entry = {"id": local, "gramps_id": gramps_id, "field": field}
+    if field in (REMOVE_CHILD, CHILD_RELATION):
+        return _child_edit_before(database, edit, entry, where)
     if field == DELETE_EVENT:
         event = database.get_event_from_gramps_id(gramps_id)
         if event is None:
@@ -978,6 +980,260 @@ def _link_edit_before(database, edit, edits):
         "death_ref_index": _slot_index(person, "death"),
     }
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Child links (plan G4, PR 2): remove a child from a family, change one side of
+# a child's relationship type. ⛔ Every message is value-free, as above.
+# ---------------------------------------------------------------------------
+
+CHILD_REF_TYPES = (
+    ("NONE", 0, "None"),
+    ("BIRTH", 1, "Birth"),
+    ("ADOPTED", 2, "Adopted"),
+    ("STEPCHILD", 3, "Stepchild"),
+    ("SPONSORED", 4, "Sponsored"),
+    ("FOSTER", 5, "Foster"),
+    ("UNKNOWN", 6, "Unknown"),
+    ("CUSTOM", 7, "Custom"),
+)
+CHILD_REF_ALIASES = (("_CUSTOM", 7), ("_DEFAULT", 1))
+"""A copy of the package's frozen ``_child_ref_types`` table, bound by
+``tests/unit/test_child_ref_types_table.py``, because this file may not import the
+package. The running ``ChildRefType`` is checked against it before the
+transaction of any graph with a ``child_relation``."""
+
+
+def _child_relation_attributes():
+    """Key (``""`` for NONE) to ``(attribute, value)``, Custom excluded: ``document``'s twin."""
+    custom = dict(CHILD_REF_ALIASES)["_CUSTOM"]
+    return {
+        ("" if attribute == "NONE" else name): (attribute, value)
+        for attribute, value, name in CHILD_REF_TYPES
+        if value != custom
+    }
+
+
+def _relation_key(relation):
+    """A ``ChildRefType``'s key by its VALUE, or ``None`` (custom first, then unknown values)."""
+    try:
+        if relation.is_custom():
+            return None
+        value = relation.value
+    except Exception:
+        return None
+    for key, (_attribute, held) in _child_relation_attributes().items():
+        if held == value and not isinstance(value, bool):
+            return key
+    return None
+
+
+def _bound_child_index(refs, child_handle, edit, where):
+    """The ONE ``ChildRef`` an M6 edit is bound to, by child AND digest, public, or raise.
+
+    ⚠️ **The privacy re-check is a deliberate, bounded exception** to "edit_befores
+    does not re-resolve privacy" (plan G4, r1 finding 2): only the one bound
+    ``ChildRef`` of ``remove_child`` and ``child_relation``.
+    """
+    matched = edit.get("matched")
+    if not isinstance(matched, str) or not matched:
+        raise StaleEdit(
+            f"{where}: it carries no 'matched', so it is bound to nothing. Nothing was written."
+        )
+    hits = [
+        index
+        for index, ref in enumerate(refs)
+        if ref.ref == child_handle and _digest(ref) == matched
+    ]
+    if len(hits) != 1 or refs[hits[0]].get_privacy():
+        raise StaleEdit(
+            f"{where}: the child link this proposal matched has changed or is gone. "
+            "Nothing was written."
+        )
+    return hits[0]
+
+
+def _family_position(child, family_handle, where):
+    """The family's ONE position in the child's parent-family list, or raise."""
+    positions = [
+        at
+        for at, held in enumerate(child.get_parent_family_handle_list() or [])
+        if held == family_handle
+    ]
+    if len(positions) != 1:
+        raise StaleEdit(
+            f"{where}: the child no longer lists this family once among its parent families. "
+            "Nothing was written."
+        )
+    return positions[0]
+
+
+def _child_edit_before(database, edit, entry, where):
+    """``remove_child`` / ``child_relation``'s before-value, every precondition re-checked."""
+    gramps_id = entry["gramps_id"]
+    family = database.get_family_from_gramps_id(gramps_id)
+    if family is None:
+        raise StaleEdit(
+            f"edit {entry['id']!r}: {gramps_id} is not in this tree. Nothing was written."
+        )
+    child = database.get_person_from_gramps_id(str(edit.get("child")))
+    if child is None:
+        raise StaleEdit(f"{where}: the child it names is not in this tree. Nothing was written.")
+    refs = list(family.get_child_ref_list())
+    index = _bound_child_index(refs, child.get_handle(), edit, where)
+    if entry["field"] == CHILD_RELATION:
+        side = edit.get("side")
+        keys = _child_relation_attributes()
+        if side not in ("father", "mother") or edit.get("now") not in keys:
+            raise StaleEdit(
+                f"{where}: it names no side or type this writer sets. Nothing was written."
+            )
+        ref = refs[index]
+        relation = ref.get_father_relation() if side == "father" else ref.get_mother_relation()
+        if _relation_key(relation) != edit.get("was"):
+            raise StaleEdit(
+                f"{where}: the tree no longer holds the relation this edit expects. "
+                "Nothing was written."
+            )
+        entry["before"] = {"index": index, "side": side, "relation": _state_of(relation)}
+        return entry
+    entry["before"] = {
+        "index": index,
+        "ref": _state_of(refs[index]),
+        "family_index": _family_position(child, family.get_handle(), where),
+    }
+    return entry
+
+
+def _child_ref_types_or_refuse(graph, child_ref_type_class):
+    """⛔ The slot-name check's twin for child link types (G4-8). Before ``DbTxn``.
+
+    Scoped to a graph with a ``child_relation``: the writer sets a side through
+    ``getattr(ChildRefType, attribute)`` from the frozen copy, and compares the
+    current side by value through it. So the RUNNING class's upper-case integer
+    names (aliases included) must be exactly the frozen ones, and each built-in
+    value must still carry its untranslated name.
+    """
+    if not any(edit.get("field") == CHILD_RELATION for edit in _edits_of(graph)):
+        return
+    custom = dict(CHILD_REF_ALIASES)["_CUSTOM"]
+    try:
+        running = set()
+        for name in dir(child_ref_type_class):
+            value = getattr(child_ref_type_class, name, None)
+            if name != name.upper() or isinstance(value, bool) or not isinstance(value, int):
+                continue
+            running.add((name, value))
+        frozen = {(attribute, value) for attribute, value, _name in CHILD_REF_TYPES}
+        frozen |= set(CHILD_REF_ALIASES)
+        same = running == frozen and all(
+            child_ref_type_class(value).xml_str() == name
+            for _attribute, value, name in CHILD_REF_TYPES
+            if value != custom
+        )
+    except Exception:
+        same = False
+    if not same:
+        raise ValueError(
+            "this Gramps no longer declares the child relationship types the way this tool "
+            "was built against. Nothing has been written, and the whole document was refused."
+        )
+
+
+def _apply_child_edits(database, trans, links):
+    """⭐ The M6 part of the link pass (plan G4 PR 2): per family, relations, then removals.
+
+    ⛔ Per family (first appearance): every ``child_relation`` first, grouped by
+    child, the bound ``ChildRef`` located ONCE against the initial digest and both
+    sides applied to it; then every ``remove_child`` in DESCENDING index, each
+    popping the ``ChildRef`` and the family from the child's parent-family list
+    (G4-7: both, in this one transaction, or neither). Each family is committed
+    once; each child person once, at the end. Never ``remove_person`` or
+    ``remove_family`` (G4-9).
+
+    Returns ``(applied, edited families, edited people)``.
+    """
+    from gramps.gen.lib import ChildRefType
+
+    applied = []
+    families = []
+    children = {}
+    attributes = _child_relation_attributes()
+    m6 = [edit for edit in links if edit.get("field") in (REMOVE_CHILD, CHILD_RELATION)]
+    for family_id in dict.fromkeys(str(edit.get("gramps_id")) for edit in m6):
+        family = database.get_family_from_gramps_id(family_id)
+        mine = [edit for edit in m6 if str(edit.get("gramps_id")) == family_id]
+        relation_edits = [edit for edit in mine if edit.get("field") == CHILD_RELATION]
+        for child_id in dict.fromkeys(str(edit.get("child")) for edit in relation_edits):
+            child = database.get_person_from_gramps_id(child_id)
+            group = [edit for edit in relation_edits if str(edit.get("child")) == child_id]
+            where = f"edit {group[0].get('id')!r} (child_relation on {family_id})"
+            refs = list(family.get_child_ref_list())
+            index = _bound_child_index(refs, child.get_handle(), group[0], where)
+            if any(edit.get("matched") != group[0].get("matched") for edit in group):
+                raise StaleEdit(
+                    f"{where}: two edits of one child link are bound to different links. "
+                    "Nothing was written."
+                )
+            ref = refs[index]
+            for edit in group:
+                side = edit.get("side")
+                before = (
+                    ref.get_father_relation() if side == "father" else ref.get_mother_relation()
+                )
+                restore = {"index": index, "side": side, "relation": _state_of(before)}
+                new = ChildRefType(getattr(ChildRefType, attributes[edit.get("now")][0]))
+                if side == "father":
+                    ref.set_father_relation(new)
+                else:
+                    ref.set_mother_relation(new)
+                applied.append(
+                    {
+                        "id": edit.get("id"),
+                        "gramps_id": family_id,
+                        "field": CHILD_RELATION,
+                        "before": f"{child_id} {side} {edit.get('was') or 'None'}",
+                        "after": f"{child_id} {side} {edit.get('now') or 'None'}",
+                        "restore": restore,
+                    }
+                )
+        removals = []
+        for edit in (e for e in mine if e.get("field") == REMOVE_CHILD):
+            child_id = str(edit.get("child"))
+            if child_id not in children:
+                children[child_id] = database.get_person_from_gramps_id(child_id)
+            child = children[child_id]
+            where = f"edit {edit.get('id')!r} (remove_child on {family_id})"
+            index = _bound_child_index(
+                list(family.get_child_ref_list()), child.get_handle(), edit, where
+            )
+            removals.append((index, edit, child_id, where))
+        for index, edit, child_id, where in sorted(
+            removals, key=lambda item: item[0], reverse=True
+        ):
+            child = children[child_id]
+            position = _family_position(child, family.get_handle(), where)
+            refs = list(family.get_child_ref_list())
+            gone = refs.pop(index)
+            family.set_child_ref_list(refs)
+            held = list(child.get_parent_family_handle_list())
+            held.pop(position)
+            child.set_parent_family_handle_list(held)
+            applied.append(
+                {
+                    "id": edit.get("id"),
+                    "gramps_id": family_id,
+                    "field": REMOVE_CHILD,
+                    "before": child_id,
+                    "after": "",
+                    "restore": {"index": index, "ref": _state_of(gone), "family_index": position},
+                }
+            )
+        database.commit_family(family, trans)
+        families.append(family_id)
+    for child in children.values():
+        database.commit_person(child, trans)
+    return applied, families, list(children)
 
 
 def _deleted_events_not_attached_or_refuse(graph, edits):
@@ -1052,13 +1308,15 @@ def _apply_link_edits(database, trans, edits):
     """⭐ The link pass (plan G4): after the C2 edits, before citations, in the same transaction.
 
     ⛔ **Fixed apply order**: per person (first appearance), its shares in graph
-    order, then its removals in DESCENDING index; then every delete, last, so a
-    delete runs only after this graph's removals of its referrers. Each person
-    is fetched once and committed once.
+    order, then its removals in DESCENDING index; then the child links (PR 2,
+    ``_apply_child_edits``: per family, relations, then removals); then every
+    delete, last, so a delete runs only after this graph's removals of its
+    referrers. Each person is fetched once and committed once.
 
     Undo is the journal's ``restore`` payloads in REVERSE apply order.
 
-    Returns ``(applied, edited people, deleted events)``.
+    Returns ``(applied, edited people, deleted events, edited families)``; a
+    ``remove_child``'s child is an edited person (the owner's ruling, PR 2).
     """
     from gramps.gen.lib import EventRef, EventType
 
@@ -1155,6 +1413,12 @@ def _apply_link_edits(database, trans, edits):
             )
         database.commit_person(person, trans)
         people.append(gramps_id)
+    # ⭐ PR 2 (M6): child links, after the event references and before deletes.
+    families = []
+    if any(edit.get("field") in (REMOVE_CHILD, CHILD_RELATION) for edit in links):
+        more, families, children = _apply_child_edits(database, trans, links)
+        applied.extend(more)
+        people.extend(children)
     for edit in (e for e in links if e.get("field") == DELETE_EVENT):
         gramps_id = str(edit.get("gramps_id"))
         event = database.get_event_from_gramps_id(gramps_id)
@@ -1171,7 +1435,7 @@ def _apply_link_edits(database, trans, edits):
             }
         )
         deleted.append(gramps_id)
-    return applied, people, deleted
+    return applied, people, deleted, families
 
 
 def _name_types_or_refuse(graph, name_type_class):
@@ -1476,12 +1740,17 @@ def write(dbstate, graph):
             from gramps.gen.lib import EventType
 
             _slot_names_or_refuse(graph, EventType)
+        if any(edit.get("field") == CHILD_RELATION for edit in edits):
+            from gramps.gen.lib import ChildRefType
+
+            _child_ref_types_or_refuse(graph, ChildRefType)
     applied = []
     pending_names = []
     edited_people = []
     edited_events = []
     edited_notes = []
     deleted_events = []
+    edited_families = []
 
     with DbTxn(("Document: " + str(title))[:80], database) as trans:
         # --- the source ------------------------------------------------------
@@ -1796,7 +2065,9 @@ def write(dbstate, graph):
 
         # --- link edits (plan G4): after the field edits, before citations ---
         if any(edit.get("field") in LINK_FIELDS for edit in edits):
-            linked, linked_people, deleted_events = _apply_link_edits(database, trans, edits)
+            linked, linked_people, deleted_events, edited_families = _apply_link_edits(
+                database, trans, edits
+            )
             applied = list(applied) + linked
             edited_people = list(dict.fromkeys(list(edited_people) + linked_people))
 
@@ -1887,6 +2158,7 @@ def write(dbstate, graph):
                 ("people", edited_people),
                 ("events", edited_events),
                 ("notes", edited_notes),
+                ("families", edited_families),
             )
             if ids
         }

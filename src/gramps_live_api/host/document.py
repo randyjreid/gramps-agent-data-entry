@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from gramps_live_api.core import render_guard
+from gramps_live_api.core._child_ref_types import CHILD_REF_ALIASES, CHILD_REF_TYPES
 from gramps_live_api.core._name_types import ACCEPTED_NAME_TYPES
 from gramps_live_api.core._note_types import ACCEPTED_NOTE_TYPES
 from gramps_live_api.core._place_types import ACCEPTED_PLACE_TYPES
@@ -378,6 +379,53 @@ LINK_LABELS: dict[str, str] = dict(
     child_relation="change a child's relationship type",
 )
 
+CHILD_SIDES: tuple[str, ...] = ("father", "mother")
+"""A ``child_relation`` edit's ``side``: Gramps' ``ChildRef.frel`` or ``mrel``."""
+
+CHILD_SUFFIX = ":child"
+"""The synthetic local id of the child an M6 edit names: ``<edit id>:child``."""
+
+CHILD_REF_CUSTOM: int = dict(CHILD_REF_ALIASES)["_CUSTOM"]
+"""``ChildRefType._CUSTOM``'s value, from the frozen table."""
+
+CHILD_RELATION_KEYS: dict[str, int] = {
+    ("" if attribute == "NONE" else name): value
+    for attribute, value, name in CHILD_REF_TYPES
+    if value != CHILD_REF_CUSTOM
+}
+"""⛔ **The relationship types a ``child_relation`` edit reads and sets** (plan G4
+PR 2, G4-8; the owner's ruling of 4 Dec 2026), key to the ``ChildRefType`` VALUE.
+
+Derived from the frozen ``core._child_ref_types`` table, with two rules of this
+project's own, never claimed as Gramps':
+
+* **NONE is spelled ``""``**, the way ``read_record`` shows it. Gramps stores it
+  as "None" (measured on 6.0.8); ``now`` may be ``""`` to set no relationship.
+* **Custom is excluded.** It is not a ``now``, and a side whose current type is
+  custom is refused before anything else ("not one this tool changes").
+
+⚠️ **Compared and set by VALUE, never by ``xml_str`` or the translated text**: a
+CUSTOM type whose text is "Adopted" has ``xml_str`` "Adopted", and a value
+outside Gramps' map has ``xml_str`` "Unknown" (the PR 2 probe)."""
+
+_CHILD_RELATION_NAMES: dict[int, str] = {value: key for key, value in CHILD_RELATION_KEYS.items()}
+
+
+def child_relation_key(value: Any, custom: bool) -> str | None:
+    """A ``ChildRefType``'s key in ``CHILD_RELATION_KEYS``, or ``None`` if no edit changes it.
+
+    ``None`` for a custom type (checked FIRST) and for any value the frozen
+    table does not name. ⛔ The value only, never its text.
+    """
+    if custom or not isinstance(value, int) or isinstance(value, bool):
+        return None
+    return _CHILD_RELATION_NAMES.get(value)
+
+
+def child_relation_shown(key: str) -> str:
+    """A relationship key as the dialog shows it: ``None`` for ``""``."""
+    return key or "None"
+
 
 def field_kind(field_name: Any) -> str | None:
     """⛔ The kind of record an edit's field changes, from EITHER table, or ``None``.
@@ -615,6 +663,17 @@ class EditState:
     """For ``delete_event``: the graph removes references to this event first, so
     "nothing refers to it" holds only after those removals."""
 
+    # ---- plan G4 PR 2 (M6): child links (additive; every other state leaves these)
+
+    relations: tuple[str, ...] = ()
+    """For ``remove_child``: the bound PUBLIC ``ChildRef``'s father and mother
+    relation as the dialog shows them (``None`` for none; a custom type's own
+    text). For ``child_relation``: empty, and ``before`` holds the side's key."""
+
+    family_index: int | None = None
+    """For ``remove_child``: the family's position in the child's parent-family
+    list, which the writer pops and the restore payload records."""
+
 
 @dataclass(frozen=True)
 class Resolution:
@@ -818,19 +877,24 @@ LINKED_SUFFIX = ":event"
 
 
 def link_targets(graph: Graph) -> tuple[Requested, ...]:
-    """The SECOND record each link edit names (plan G4): the ``event`` of a share or removal.
+    """The SECOND record each link edit names (plan G4), in graph order.
 
-    ⭐ **Resolved by the same lookup as every edit target**, so a private event the
-    agent named is refused by name and a missing one reported missing (ruling 1).
-    Each resolves with ``purpose="edit"`` and never appears under ATTACHING TO
-    EXISTING. ``parse`` refuses a graph whose own local ids include a synthetic
-    one, so the two can never share a key in ``Resolution.by_local_id``.
+    The ``event`` of a share or removal, as ``<edit id>:event``; the ``child`` of a
+    ``remove_child`` or ``child_relation`` (PR 2), as ``<edit id>:child``.
+
+    ⭐ **Resolved by the same lookup as every edit target**, so a private event or
+    child the agent named is refused by name and a missing one reported missing
+    (ruling 1). Each resolves with ``purpose="edit"`` and never appears under
+    ATTACHING TO EXISTING. ``parse`` refuses a graph whose own local ids include
+    a synthetic one, so the two can never share a key in ``Resolution.by_local_id``.
     """
-    return tuple(
-        Requested(str(edit["id"]) + LINKED_SUFFIX, str(edit["event"]), "event")
-        for edit in graph.edits
-        if edit.get("field") in (SHARE_EVENT, REMOVE_EVENT)
-    )
+    out: list[Requested] = []
+    for edit in graph.edits:
+        if edit.get("field") in (SHARE_EVENT, REMOVE_EVENT):
+            out.append(Requested(str(edit["id"]) + LINKED_SUFFIX, str(edit["event"]), "event"))
+        elif edit.get("field") in (REMOVE_CHILD, CHILD_RELATION):
+            out.append(Requested(str(edit["id"]) + CHILD_SUFFIX, str(edit["child"]), "person"))
+    return tuple(out)
 
 
 def _entries(graph: Graph, group: str) -> tuple[dict[str, Any], ...]:
@@ -1864,6 +1928,10 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
             # stores it through the create path's own ``_event_role``.
             if "event" in allowed and not edit["event"]:
                 raise GraphInvalid(f"{where} names no event: its 'event' is empty.")
+            if "child" in allowed and not edit["child"]:
+                raise GraphInvalid(f"{where} names no child: its 'child' is empty.")
+            if field_name == CHILD_RELATION:
+                _check_child_relation(where, edit)
             if field_name in MATCHED_FIELDS and bound and not _DIGEST.fullmatch(edit[MATCHED]):
                 raise GraphInvalid(
                     f"{where}'s 'matched' is not a digest of 64 lowercase hex characters, "
@@ -1941,6 +2009,30 @@ def _check_edits(edits: Sequence[dict[str, Any]], *, bound: bool) -> None:
         mine[triple] = str(edit["id"])
 
 
+def _check_child_relation(where: str, edit: dict[str, Any]) -> None:
+    """⛔ A ``child_relation``'s ``side``, ``was`` and ``now`` (plan G4 PR 2, G4-8).
+
+    ``side`` is ``father`` or ``mother``; ``was`` and ``now`` are keys of
+    ``CHILD_RELATION_KEYS`` (``""`` for None; Custom is none of them); and the
+    edit must change something. A ``was`` that is not a key could never match
+    the tree, so it is refused here rather than read as stale later.
+    """
+    keys = ", ".join(repr(key) for key in CHILD_RELATION_KEYS)
+    if edit["side"] not in CHILD_SIDES:
+        raise GraphInvalid(f"{where} names a side that is neither 'father' nor 'mother'.")
+    for part in ("was", "now"):
+        if edit[part] not in CHILD_RELATION_KEYS:
+            raise GraphInvalid(
+                f"{where}'s {part!r} is not a relationship type this edit reads or "
+                f"sets. It is one of: {keys} ('' is None)."
+            )
+    if edit["was"] == edit["now"]:
+        raise GraphInvalid(
+            f"{where} would not change the {edit['side']} relation: 'now' equals 'was'. "
+            "Leave the edit out."
+        )
+
+
 def _check_links(
     edits: Sequence[dict[str, Any]],
     known: set[str],
@@ -1965,6 +2057,8 @@ def _check_links(
     shared: dict[str, str] = {}
     deleted: dict[str, str] = {}
     changed: dict[str, str] = {}
+    children_removed: dict[tuple[str, str], str] = {}
+    relations: dict[tuple[str, str, str], str] = {}
     for edit in edits:
         field_name, local = edit.get("field"), str(edit.get("id"))
         gramps_id = str(edit.get("gramps_id"))
@@ -1992,6 +2086,8 @@ def _check_links(
             pairs[pair] = (local, str(field_name))
             if field_name == SHARE_EVENT:
                 shared.setdefault(pair[1], local)
+        if field_name in (REMOVE_CHILD, CHILD_RELATION):
+            _check_child_pair(edit, local, gramps_id, known, children_removed, relations)
         if field_name == DELETE_EVENT:
             if gramps_id in deleted:
                 raise GraphInvalid(
@@ -2023,6 +2119,60 @@ def _check_links(
                 f"{deleted[str(named)]!r} deletes. A record being deleted cannot also be "
                 "attached to; leave one of them out."
             )
+
+
+def _check_child_pair(
+    edit: dict[str, Any],
+    local: str,
+    family: str,
+    known: set[str],
+    children_removed: dict[tuple[str, str], str],
+    relations: dict[tuple[str, str, str], str],
+) -> None:
+    """⛔ The refusals between M6 edits (plan G4 PR 2), each naming the edit ids.
+
+    Refused: a graph whose own local ids include ``<id>:child``; the same child
+    removed from one family twice; a ``remove_child`` and a ``child_relation`` on
+    the same (family, child); two ``child_relation`` edits on the same (family,
+    child, side). A father and a mother edit on one link are allowed: the writer
+    applies both to the one bound ``ChildRef``.
+    """
+    synthetic = local + CHILD_SUFFIX
+    if synthetic in known:
+        raise GraphInvalid(
+            f"the local id {synthetic!r} is used in this graph, and it is the name "
+            f"the server gives the child edit {local!r} names. Rename that id."
+        )
+    child = str(edit["child"])
+    pair = (family, child)
+    changing = sorted(
+        (other for (fam, kid, _side), other in relations.items() if (fam, kid) == pair),
+    )
+    if edit["field"] == REMOVE_CHILD:
+        if pair in children_removed:
+            raise GraphInvalid(
+                f"the edits {children_removed[pair]!r} and {local!r} both remove {child} "
+                f"from {family}. Remove it once."
+            )
+        if changing:
+            raise GraphInvalid(
+                f"the edits {changing[0]!r} and {local!r} change and remove the link of "
+                f"{child} to {family}. Leave one of them out."
+            )
+        children_removed[pair] = local
+        return
+    if pair in children_removed:
+        raise GraphInvalid(
+            f"the edits {children_removed[pair]!r} and {local!r} remove and change the link "
+            f"of {child} to {family}. Leave one of them out."
+        )
+    key = (family, child, str(edit["side"]))
+    if key in relations:
+        raise GraphInvalid(
+            f"the edits {relations[key]!r} and {local!r} both change the {key[2]} relation "
+            f"of {child} in {family}. One edit per side."
+        )
+    relations[key] = local
 
 
 def _check_name_targets(
@@ -2483,7 +2633,44 @@ def _link_lines(
                 )
             )
         return out
+    if field_name == REMOVE_CHILD:
+        # ⭐ PR 2 (G4-7, G4-9). The relations are the bound PUBLIC ChildRef's,
+        # from ``EditState``; a private ChildRef is never a candidate.
+        relations = (
+            f"father: {state.relations[0]}, mother: {state.relations[1]}"
+            if state is not None and len(state.relations) == 2
+            else NOT_READ
+        )
+        child_id, family_id = str(edit.get("child")), str(edit.get("gramps_id"))
+        out = _wrap(f"- child: {_linked_child(edit, resolved)} ({relations})", indent)
+        out.extend(_wrap(f"and {family_id} is removed from {child_id}'s parent families", deeper))
+        if state is not None and state.references:
+            out.extend(
+                _wrap("the link's own " + _held_line(state.references, " go with it"), deeper)
+            )
+        out.extend(_wrap("the person and the family both stay in the tree", deeper))
+        return out
+    if field_name == CHILD_RELATION:
+        # ⭐ The before-value is the TREE's (``EditState.before``, set only with
+        # ``matched``), never the graph's ``was``.
+        before = (
+            child_relation_shown(state.before) if state is not None and state.matched else NOT_READ
+        )
+        after = child_relation_shown(str(edit.get("now")))
+        return _wrap(
+            f"child {_linked_child(edit, resolved)}: {edit.get('side')} relation: "
+            f"{before} -> {after}",
+            indent,
+        )
     raise GraphInvalid(f"internal: no dialog line for the link field {field_name!r}")
+
+
+def _linked_child(edit: dict[str, Any], resolved: dict[str, Resolved]) -> str:
+    """The child an M6 edit names, as the TREE shows it, else its Gramps ID (PR 2)."""
+    node = resolved.get(str(edit.get("id")) + CHILD_SUFFIX)
+    if node is not None and node.found:
+        return f"{node.gramps_id}  {node.display}"
+    return str(edit.get("child"))
 
 
 def _edit_lines(edit: dict[str, Any], state: EditState | None, attached_to: Any) -> list[str]:
@@ -3405,6 +3592,17 @@ def _caller_edit_line(edit: dict[str, Any]) -> str:
         return f"- event {edit.get('event')} (this person's reference to it is removed)"
     if field_name == DELETE_EVENT:
         return "x DELETE this event from the tree (refused if anything still refers to it)"
+    if field_name == REMOVE_CHILD:
+        return (
+            f"- child {edit.get('child')} (this family's link to the child is removed; "
+            "both stay in the tree)"
+        )
+    if field_name == CHILD_RELATION:
+        return (
+            f"child {edit.get('child')}: {edit.get('side')} relation: "
+            f"{child_relation_shown(str(edit.get('was')))} -> "
+            f"{child_relation_shown(str(edit.get('now')))}"
+        )
     if field_name == PREPEND:
         return "note text: adding at the top, the existing text kept below it:"
     if field_name == "date":

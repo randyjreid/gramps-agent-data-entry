@@ -204,6 +204,7 @@ class LinkPerson:
         birth: int = -1,
         death: int = -1,
         private: bool = False,
+        parent_families: tuple[str, ...] = (),
         log: Log = QUIET,
     ) -> None:
         self.handle = handle
@@ -213,6 +214,7 @@ class LinkPerson:
         self.birth_ref_index = birth
         self.death_ref_index = death
         self.private = private
+        self.parent_family_list = list(parent_families)
         self._log = log
 
     # reads
@@ -237,6 +239,14 @@ class LinkPerson:
     def get_event_ref_list(self) -> list[LinkEventRef]:
         # ⭐ The live list, as Gramps hands it back.
         return self.event_ref_list
+
+    def get_parent_family_handle_list(self) -> list[str]:
+        # ⭐ The live list, as Gramps hands it back (G4 PR 2).
+        return self.parent_family_list
+
+    def set_parent_family_handle_list(self, handles: list[str]) -> None:
+        self._log("person", "set_parent_family_handle_list", list(handles))
+        self.parent_family_list = handles
 
     def get_birth_ref(self) -> LinkEventRef | None:
         if 0 <= self.birth_ref_index < len(self.event_ref_list):
@@ -286,6 +296,7 @@ class LinkPerson:
             "event_ref_list": self.event_ref_list,
             "birth_ref_index": self.birth_ref_index,
             "death_ref_index": self.death_ref_index,
+            "parent_family_list": self.parent_family_list,
         }
 
 
@@ -396,14 +407,155 @@ def state_to_event(state: dict[str, Any]) -> LinkEvent:
     return event
 
 
+CHILD_REF_TYPES = dict(
+    NONE=0, BIRTH=1, ADOPTED=2, STEPCHILD=3, SPONSORED=4, FOSTER=5, UNKNOWN=6, CUSTOM=7
+)
+"""``ChildRefType``'s attributes, with Gramps 6.0.8's values (G4 PR 2 probe)."""
+
+CHILD_KEYS = {0: "None", 1: "Birth", 2: "Adopted", 3: "Stepchild", 4: "Sponsored", 5: "Foster"}
+CHILD_KEYS[6] = "Unknown"
+
+
+class FakeChildRefType:
+    """A ``ChildRefType`` shaped as the G4 PR 2 probe measured Gramps 6.0.8's.
+
+    ``xml_str`` is the CUSTOM text for a custom type (so a custom "Adopted" reads
+    "Adopted"), the untranslated name for a mapped value, and "Unknown" for any
+    other value. ``_CUSTOM = 7`` and ``_DEFAULT = 1`` (Birth), as measured.
+    """
+
+    _CUSTOM = 7
+    _DEFAULT = 1
+
+    def __init__(self, value: Any = None) -> None:
+        if isinstance(value, tuple):
+            self.value, self.string = value
+        else:
+            self.value, self.string = (self._DEFAULT if value is None else value), ""
+
+    def is_custom(self) -> bool:
+        return self.value == self._CUSTOM
+
+    def xml_str(self) -> str:
+        return self.string if self.is_custom() else CHILD_KEYS.get(self.value, "Unknown")
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, int):
+            return self.value == other
+        if isinstance(other, FakeChildRefType):
+            return (self.value, self.string) == (other.value, other.string)
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((self.value, self.string))
+
+    def get_object_state(self) -> dict[str, Any]:
+        return {"_class": "ChildRefType", "value": self.value, "string": self.string}
+
+    def __str__(self) -> str:
+        return self.xml_str()
+
+
+for _attribute, _value in CHILD_REF_TYPES.items():
+    setattr(FakeChildRefType, _attribute, _value)
+
+
+def child_type(relation: Any) -> FakeChildRefType:
+    """``"Adopted"`` to the built-in type; ``""`` or ``"None"`` to NONE; ``"custom:X"``."""
+    if isinstance(relation, FakeChildRefType):
+        return FakeChildRefType((relation.value, relation.string))
+    if isinstance(relation, int):
+        return FakeChildRefType(relation)
+    if relation.startswith("custom:"):
+        return FakeChildRefType((CHILD_REF_TYPES["CUSTOM"], relation[len("custom:") :]))
+    return FakeChildRefType(CHILD_REF_TYPES[(relation or "None").upper()])
+
+
+class LinkChildRef:
+    """A ``ChildRef``: the child's handle, both relations, its own privacy, citations, notes."""
+
+    def __init__(
+        self,
+        ref: str = "",
+        father: Any = "Birth",
+        mother: Any = "Birth",
+        *,
+        private: bool = False,
+        citations: tuple[str, ...] = (),
+        notes: tuple[str, ...] = (),
+        log: Log = QUIET,
+    ) -> None:
+        self.ref = ref
+        self.frel = child_type(father)
+        self.mrel = child_type(mother)
+        self.private = private
+        self.citation_list = list(citations)
+        self.note_list = list(notes)
+        self._log = log
+
+    def get_father_relation(self) -> FakeChildRefType:
+        return self.frel
+
+    def get_mother_relation(self) -> FakeChildRefType:
+        return self.mrel
+
+    def set_father_relation(self, relation: FakeChildRefType) -> None:
+        # ⭐ Gramps' ``frel.set(rel)``: the value is COPIED (measured, PR 2 probe).
+        self._log("childref", "set_father_relation", relation.value)
+        self.frel = child_type(relation)
+
+    def set_mother_relation(self, relation: FakeChildRefType) -> None:
+        self._log("childref", "set_mother_relation", relation.value)
+        self.mrel = child_type(relation)
+
+    def get_privacy(self) -> bool:
+        return self.private
+
+    def get_citation_list(self) -> list[str]:
+        return list(self.citation_list)
+
+    def get_note_list(self) -> list[str]:
+        return list(self.note_list)
+
+    def get_object_state(self) -> dict[str, Any]:
+        return {
+            "_class": "ChildRef",
+            "private": self.private,
+            "citation_list": self.citation_list,
+            "note_list": self.note_list,
+            "ref": self.ref,
+            "frel": self.frel,
+            "mrel": self.mrel,
+        }
+
+
+def state_to_child_ref(state: dict[str, Any], log: Log = QUIET) -> LinkChildRef:
+    """The test-side ``json_utils.data_to_object`` for a ``ChildRef``."""
+    ref = LinkChildRef(state["ref"], log=log)
+    ref.frel = FakeChildRefType((state["frel"]["value"], state["frel"]["string"]))
+    ref.mrel = FakeChildRefType((state["mrel"]["value"], state["mrel"]["string"]))
+    ref.private = state["private"]
+    ref.citation_list = list(state["citation_list"])
+    ref.note_list = list(state["note_list"])
+    return ref
+
+
 class LinkFamily:
     def __init__(
-        self, handle: str, gramps_id: str, *refs: LinkEventRef, private: bool = False
+        self,
+        handle: str,
+        gramps_id: str,
+        *refs: LinkEventRef,
+        private: bool = False,
+        children: tuple[LinkChildRef, ...] = (),
+        log: Log = QUIET,
     ) -> None:
         self.handle = handle
         self.gramps_id = gramps_id
         self.event_ref_list = list(refs)
         self.private = private
+        self.child_ref_list = list(children)
+        self._log = log
 
     def get_handle(self) -> str:
         return self.handle
@@ -423,8 +575,23 @@ class LinkFamily:
     def get_mother_handle(self) -> str:
         return ""
 
-    def get_child_ref_list(self) -> list[Any]:
-        return []
+    def get_child_ref_list(self) -> list[LinkChildRef]:
+        # ⭐ The live list, as Gramps hands it back (G4 PR 2).
+        return self.child_ref_list
+
+    def set_child_ref_list(self, refs: list[LinkChildRef]) -> None:
+        self._log("family", "set_child_ref_list", [r.ref for r in refs])
+        self.child_ref_list = refs
+
+    def get_object_state(self) -> dict[str, Any]:
+        return {
+            "_class": "Family",
+            "handle": self.handle,
+            "gramps_id": self.gramps_id,
+            "private": self.private,
+            "event_ref_list": self.event_ref_list,
+            "child_ref_list": self.child_ref_list,
+        }
 
 
 class LinkRecord:
@@ -510,6 +677,9 @@ class LinkTree:
     def commit_person(self, person: LinkPerson, _trans: Any) -> None:
         self.log("tree", "commit_person", person.gramps_id)
 
+    def commit_family(self, family: LinkFamily, _trans: Any) -> None:
+        self.log("tree", "commit_family", family.gramps_id)
+
     def commit_event(self, event: LinkEvent, _trans: Any) -> None:
         self.log("tree", "commit_event", event.gramps_id)
 
@@ -543,6 +713,7 @@ def install_link_gramps(monkeypatch: pytest.MonkeyPatch, log: Log) -> None:
     lib.Event = make_event  # type: ignore[attr-defined]
     lib.EventType = FakeEventType  # type: ignore[attr-defined]
     lib.EventRoleType = FakeRoleType  # type: ignore[attr-defined]
+    lib.ChildRefType = FakeChildRefType  # type: ignore[attr-defined]
 
     db = sys.modules["gramps.gen.db"]
     original = db.DbTxn  # type: ignore[attr-defined]
