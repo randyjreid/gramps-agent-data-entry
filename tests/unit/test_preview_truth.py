@@ -510,3 +510,67 @@ def test_W_propose_absent_no_warnings_key_without_one(
 
     assert "warnings" not in reply, reply
     assert set(reply) == {"proposal_id", "summary", "preview"}, reply
+
+
+# ---------------------------------------------------------------------------
+# #328 -- each target walked once per call (/code-review r1)
+# ---------------------------------------------------------------------------
+
+
+class _CountingRecord(_Record):
+    """``_Record``, counting how often its citation list is read."""
+
+    def __init__(self, handle: str, gramps_id: str, cited: tuple[str, ...] = ()) -> None:
+        super().__init__(handle, gramps_id, cited)
+        self.list_reads = 0
+
+    def get_citation_list(self) -> list[str]:
+        self.list_reads += 1
+        return super().get_citation_list()
+
+
+class _CountingTree(_Tree):
+    """``_Tree``, counting citation fetches by handle."""
+
+    def __init__(self, *records: tuple[str, Any], citations: tuple[_Citation, ...] = ()) -> None:
+        super().__init__(*records, citations=citations)
+        self.citation_fetches = 0
+
+    def get_citation_from_handle(self, handle: str) -> Any:
+        self.citation_fetches += 1
+        return super().get_citation_from_handle(handle)
+
+
+def _two_new_citations() -> dict[str, Any]:
+    graph = _trigger(source="s")
+    graph["citations"].append(node("d", source="s", attach_to=["f"]))
+    return graph
+
+
+def test_W_cache_two_new_citations_on_one_target_read_its_list_once() -> None:
+    family = _CountingRecord("H_F3", "F0003", ("H_C4", "H_C5", "H_C6"))
+    tree = _CountingTree(
+        ("family", family),
+        ("source", S0002),
+        citations=(C0004, C0005_PRIVATE, C0006_OTHER),
+    )
+
+    resolution = _resolve(tree, _two_new_citations())
+
+    assert family.list_reads == 1
+    assert tree.citation_fetches == 3
+    assert [(e.citation, e.through) for e in resolution.already_sourced] == [
+        ("c", ("C0004",)),
+        ("d", ("C0004",)),
+    ]
+
+
+def test_W_cache_an_unreadable_target_is_tried_once() -> None:
+    family = _CountingRecord("H_F3", "F0003", ("H_C4",))
+    family.unreadable = True
+    tree = _CountingTree(("family", family), ("source", S0002), citations=(C0004,))
+
+    resolution = _resolve(tree, _two_new_citations())
+
+    assert family.list_reads == 1
+    assert resolution.already_sourced == ()
