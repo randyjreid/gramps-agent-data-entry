@@ -219,12 +219,14 @@ JOURNAL_FIELDS = (
     "commits",
     "tree",
     "edited_existing",
+    "deleted_existing",
 )
 """⛔ The only fields the reader takes from a journal. The graph and the preview
 it also holds are the owner's data and are never read here.
 
 ⭐ ``edited_existing`` names the records an edit changed (plan C2). A journal
-written for a proposal without edits has none, and it reads as nothing."""
+written for a proposal without edits has none, and it reads as nothing.
+``deleted_existing`` names the events a link edit deleted (plan G4), the same way."""
 
 
 def find_journals(
@@ -371,17 +373,20 @@ def decide(
         created: dict[str, list[str]] = {}
         attached: dict[str, list[str]] = {}
         edited: dict[str, list[str]] = {}
+        deleted: dict[str, list[str]] = {}
         trees: list[str] = []
         for journal in completed:
             _merge(created, _ids(journal.get("created")))
             _merge(attached, _ids(journal.get("attached_to_existing")))
             _merge(edited, _ids(journal.get("edited_existing")))
+            _merge(deleted, _ids(journal.get("deleted_existing")))
             trees.append(str(journal.get("tree") or ""))
         if covered and ended is not None:
             states.append(state_for(ended.get("commits")))
             _merge(created, _ids(ended.get("created")))
             _merge(attached, _ids(ended.get("attached")))
             _merge(edited, _ids(ended.get("edited")))
+            _merge(deleted, _ids(ended.get("deleted")))
             trees.append(str(ended.get("tree") or ""))
         if any(state is None for state in states):
             answer.update(state=UNKNOWN, reason=COMMITS_NOT_RECORDED)
@@ -393,6 +398,9 @@ def decide(
         # for a proposal without edits is exactly what it was.
         if edited:
             answer["edited"] = edited
+        # ⛔ Plan G4, the same rule: ``deleted`` only when a write deleted something.
+        if deleted:
+            answer["deleted"] = deleted
         answer["trees"] = [tree for tree in dict.fromkeys(trees) if tree]
         if covered:
             answer["journal_completed"] = False

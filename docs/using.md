@@ -412,6 +412,33 @@ through `approve_document`.
   in the existing text is shown as a space, and the dialog says so; the tree keeps it.
 - `document_status` reports `edited`: the people, events and notes that were changed.
 
+### Changing which records point at which: `propose_links`
+
+`propose_links` takes the same `edits` list for three changes that `propose_edit` does not make:
+sharing an existing event with an existing person, removing a person's reference to an event, and
+deleting an event that nothing refers to. Moving an event from one person to another is a share and
+a removal in one proposal; deleting an event somebody is on is a removal and a delete in one
+proposal. Each tool refuses the other's edits, so a name change and a move need two proposals.
+
+- The dialog shows each change under **EDITING EXISTING**: the event as the tree holds it, who is on
+  it, and, for a removal, who is left on it afterwards. A removal that leaves nobody on an event
+  says so, and says the event stays in the tree, unless the same proposal deletes it.
+- A shared Birth or Death becomes the person's birth or death event when they have none, exactly as
+  a new one does. Removing a person's birth or death reference is allowed, and the dialog says they
+  will have no birth (or death) event afterwards.
+- A removal is bound to the exact reference the proposal saw: its role, its privacy, its own
+  citations and notes. If any of that changed since, nothing is written. A delete is bound to the
+  whole event the same way.
+- A delete is refused while anything still refers to the event, after the removals in the same
+  proposal: a person, a family, or a note whose text links to it. The people and families are named
+  when they are all public and nothing else refers to it; otherwise the refusal says only that the
+  event is still in use.
+- An event's own citations, notes and place are never deleted with it; the dialog lists them, and
+  `find_orphans` shows any that nothing else uses afterwards.
+- `document_status` reports `edited` for the people changed and `deleted` for the events deleted.
+  `deleted` lists the Gramps IDs from the undo record as they are, because the tree no longer holds
+  them to check.
+
 ## Why `check` refuses a locked tree
 
 > ⚠️ **Why `locked` stops us, when the lock itself forbids nothing.** Gramps' lock is **advisory**: a

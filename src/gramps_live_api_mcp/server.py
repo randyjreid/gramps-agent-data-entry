@@ -64,6 +64,7 @@ TOOL_NAMES = frozenset(
     {
         "propose_document",
         "propose_edit",
+        "propose_links",
         "approve_document",
         "find_people",
         "find_place",
@@ -89,8 +90,8 @@ TOOL_NAMES = frozenset(
 """The whole surface, and the tests assert the server's own answer equals this.
 
 ⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
-then twenty, then twenty-one, and it is now twenty-two**, and the number was never
-the invariant.
+then twenty, then twenty-one, then twenty-two, and it is now twenty-three**, and the
+number was never the invariant.
 What criterion 1 is actually about survives the note flow's retirement
 unchanged: the surface is asserted against what the server exposes rather than against a comment.
 ⛔ **``approve_document`` still answers *shown*, not *written*.** What the owner
@@ -185,6 +186,8 @@ not in Gramps' vocabulary and the date will not parse.
 The graph's groups are exactly: people, places, events, source, citations,
 families, notes. Any other top-level key is refused by name.
 propose_edit also takes "edits", to change records already in the tree.
+propose_links takes "edits" that share, remove or delete events, to change which
+records point at which.
 """
 
 
@@ -460,8 +463,8 @@ DOCUMENT_STATUS_DESCRIPTION = (
     "Call it after approve_document; it never waits. state: pending (stored, not "
     "sent); withdrawn (withdraw_document was called; it can never be approved); "
     "dispatched (Gramps has it, dialog not yet open); shown (dialog open); "
-    "written, with the Gramps IDs created and attached, and edited when existing "
-    "records were changed; unchanged (approved, but "
+    "written, with the Gramps IDs created and attached, edited when existing "
+    "records were changed, and deleted when events were deleted; unchanged (approved, but "
     "the tree already held everything); cancelled; refused (reason says why); "
     "failed (an error before writing, nothing written); unknown (nothing recorded "
     "says how it ended, e.g. Gramps closed or is still finishing: check the tree "
@@ -527,6 +530,65 @@ No other edit can be cited, and a note cannot be attached to an edit. A private
 record is refused by name.
 """
 
+PROPOSE_LINKS_DESCRIPTION = """\
+Change which records point at which, as ONE graph: share an existing event with
+an existing person, remove a person's reference to an event, or delete an event
+nothing refers to. Writes nothing; returns a proposal id and a preview. Then
+approve_document: the owner sees each change, who is on the event, and who is
+left on it.
+
+*** READ FIRST with read_record (a person's events, an event's participants).
+The server binds each removal and delete to what the tree holds now; if the
+tree has changed by approval, nothing is written. ***
+
+The graph is the propose_document graph plus "edits", a list. Each edit has
+"id" (yours), "gramps_id" and "field". Every value is a string.
+
+ share_event:  "gramps_id" = the PERSON, "event" (an event Gramps ID), "role"
+   (as for a new event; "" is Primary). A Birth or Death fills the person's
+   birth or death slot when it is empty.
+ remove_event: "gramps_id" = the PERSON, "event". Removes that person's one
+   reference to the event. The event stays in the tree, even with nobody left
+   on it.
+ delete_event: "gramps_id" = the EVENT. Refused while anything still refers
+   to it (a person, a family, a note's link): remove a person's reference
+   first, in the same proposal.
+   Its citations, notes and place stay in the tree.
+
+To MOVE an event from one person to another: share_event to the new person and
+remove_event from the old one, in one proposal. To delete an event someone is
+on: remove_event, then delete_event, in one proposal.
+
+One link edit per person and event. A delete cannot be combined with a share
+or a field edit of the same event. Field changes (names, dates, places, notes)
+go through propose_edit, and propose_links refuses them. A private record is
+refused by name; a delete refused because of a record you cannot see says only
+that the event is still in use.
+"""
+
+
+def _wrong_tool(graph: Any, fields: Mapping[str, str], tool: str, other: str) -> None:
+    """⛔ Refuse an edit whose field belongs to the OTHER tool, naming it (plan G4).
+
+    Each description then stays true: ``propose_edit`` documents the field
+    edits and ``propose_links`` the link edits. Checked before parsing, so
+    nothing is stored.
+    """
+    if not isinstance(graph, dict):
+        return
+    named = [
+        str(edit.get("field"))
+        for edit in graph.get("edits") or []
+        if isinstance(edit, dict) and isinstance(edit.get("field"), str) and edit["field"] in fields
+    ]
+    if named:
+        raise ToolRefusal(
+            f"{tool} does not take the field "
+            + ", ".join(repr(name) for name in dict.fromkeys(named))
+            + f": use {other} for it. Nothing was stored."
+        )
+
+
 EDITS_BELONG_TO_PROPOSE_EDIT = (
     "propose_document does not take 'edits': it only creates records and attaches "
     "to records already in the tree. To change a field of a record already in the "
@@ -548,7 +610,8 @@ def _bind_removals(graph: dict[str, Any], matched: Mapping[str, str]) -> dict[st
     edits = []
     for edit in graph.get("edits") or []:
         entry = dict(edit)
-        if entry.get("field") == document.REMOVE_NAME and str(entry.get("id")) in matched:
+        # ⭐ Every bound field, not only a name removal (plan G4).
+        if entry.get("field") in document.MATCHED_FIELDS and str(entry.get("id")) in matched:
             entry[document.MATCHED] = matched[str(entry.get("id"))]
         edits.append(entry)
     bound["edits"] = edits
@@ -600,7 +663,21 @@ class Tools:
         parse, the same store, then ``approve_document``. Only the description
         differs, because ``propose_document``'s has no room left to document
         ``edits``.
+
+        ⛔ **A link edit is refused, naming ``propose_links``** (plan G4).
         """
+        _wrong_tool(graph, document.LINK_FIELDS, "propose_edit", "propose_links")
+        return self._propose(graph)
+
+    def propose_links(self, graph: dict[str, object]) -> dict[str, object]:
+        """Validate link edits -- share, remove, delete events -- and store them for approval.
+
+        ⭐ **The same backend as ``propose_edit``** (plan G4): one parse, one
+        resolution, one store, then ``approve_document``. Its own description,
+        because ``propose_edit``'s had 62 characters left. ⛔ A field edit is
+        refused, naming ``propose_edit``.
+        """
+        _wrong_tool(graph, document.EDIT_FIELDS, "propose_links", "propose_edit")
         return self._propose(graph)
 
     def _propose(self, graph: dict[str, object]) -> dict[str, object]:
@@ -782,7 +859,12 @@ class Tools:
         ⛔ **IDs pass the privacy check or are not returned.** Written and
         unchanged ids go through the host's ``/visible``, on the SAME tree the
         journal names; with no host, a different tree, or any failure, they
-        are ``None``. There is no path that returns an unchecked id.
+        are ``None``.
+
+        ⛔ **One exception, by the owner's ruling (OQ-6, 4 Dec 2026):
+        ``deleted``** lists the journal's IDs UNCHECKED, whatever ``/visible``
+        answers, because the tree no longer holds a deleted event to check. A
+        deleted event was public when deleted; every other ID is checked.
         """
         if not outcomes.valid(proposal_id):
             raise proposals.ProposalNotFound(
@@ -794,6 +876,7 @@ class Tools:
             answer["created"] = None
             answer["attached"] = None
             answer.pop("edited", None)
+            answer.pop("deleted", None)
             return answer
         created = answer.get("created") or {}
         attached = answer.get("attached") or {}
@@ -809,6 +892,11 @@ class Tools:
         if "edited" in answer:
             checked = self._visible(trees, answer.get("edited") or {}, {})
             answer["edited"] = None if checked is None else checked[0]
+        # ⛔ ``deleted`` is the journal's IDs UNCHECKED (OQ-6, the owner's ruling,
+        # 4 Dec 2026): ``/visible`` drops an ID the tree no longer holds, which is
+        # every deleted one. A deleted event was public when deleted (a private
+        # one is refused), and its Gramps ID is not tree content. Present only
+        # when the write deleted something (BR-3).
         return answer
 
     def withdraw_document(self, proposal_id: str) -> dict[str, object]:
@@ -1249,6 +1337,10 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="propose_edit", description=PROPOSE_EDIT_DESCRIPTION)
     def propose_edit(graph: dict[str, object]) -> dict[str, object]:
         return tools.propose_edit(graph)
+
+    @server.tool(name="propose_links", description=PROPOSE_LINKS_DESCRIPTION)
+    def propose_links(graph: dict[str, object]) -> dict[str, object]:
+        return tools.propose_links(graph)
 
     @server.tool(name="approve_document", description=APPROVE_DOCUMENT_DESCRIPTION)
     def approve_document(proposal_id: str) -> dict[str, object]:

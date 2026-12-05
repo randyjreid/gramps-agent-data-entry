@@ -408,3 +408,61 @@ def test_r1_the_STALE_reason_reads_back_through_document_status(tmp_path: Path) 
     answer = tools.document_status(ID)
     assert answer["state"] == "refused" and answer["reason"] == "stale" == outcomes.STALE
     assert answer["detail"] == "edit 'x1' (given on I0001)"
+
+
+# ---------------------------------------------------------------------------
+# Plan G4 (OQ-6, the owner's ruling): ``deleted`` lists the journal's IDs
+# UNCHECKED, and only when the write deleted something.
+# ---------------------------------------------------------------------------
+
+
+def _deleted(tmp_path: Path, host: Host | None) -> tuple[Any, Path]:
+    tools, tree, state = _tools(tmp_path, host)
+    _store(tree, ".claimed.json")
+    _journal(
+        tree,
+        created={},
+        attached_to_existing={},
+        edited_existing={"people": ["I9001"]},
+        deleted_existing={"events": ["E9001"]},
+        commits=2,
+    )
+    _ended(
+        state,
+        state="written",
+        journal=f"20261202T000000Z-abcd1234-{ID}-document",
+        journal_completed=True,
+        tree=str(tree),
+    )
+    return tools, tree
+
+
+def test_g4_deleted_is_listed_unchecked(tmp_path: Path) -> None:
+    """``/visible`` drops an ID the tree no longer holds, which is every deleted one."""
+
+    def visible(body: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "ids": {"person": ["I9001"]}}
+
+    host = Host(**{"/document/progress": {"ok": True, "progress": None}, "/visible": visible})
+    tools, _ = _deleted(tmp_path, host)
+    answer = tools.document_status(ID)
+    assert answer["state"] == "written"
+    assert answer["deleted"] == {"events": ["E9001"]}
+    assert answer["edited"] == {"people": ["I9001"]}
+
+
+def test_g4_deleted_is_listed_even_with_no_check(tmp_path: Path) -> None:
+    tools, _ = _deleted(tmp_path, None)
+    assert tools.document_status(ID)["deleted"] == {"events": ["E9001"]}
+
+
+def test_g4_a_proposal_without_a_delete_carries_no_deleted_key(tmp_path: Path) -> None:
+    tools, _ = _edited(tmp_path, None)
+    assert "deleted" not in tools.document_status(ID)
+
+
+def test_g4_a_state_that_is_not_a_write_carries_no_deleted_key(tmp_path: Path) -> None:
+    tools, tree, state = _tools(tmp_path, None)
+    _store(tree, ".claimed.json")
+    _ended(state, state="refused", reason="stale")
+    assert "deleted" not in tools.document_status(ID)

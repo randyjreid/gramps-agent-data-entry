@@ -951,6 +951,11 @@ def _write_after_backup(
         edited_summary = document.summarise_edited(result.get("edited") or {})
         if edited_summary:
             summary = summary + "; " + edited_summary
+        # ⭐ Plan G4: what the write DELETED, by the same rule. Absent unless
+        # an event was deleted, so every other summary is what it always was.
+        deleted_summary = document.summarise_deleted(result.get("deleted") or {})
+        if deleted_summary:
+            summary = summary + "; " + deleted_summary
         note("INFO", "document: wrote " + summary)
 
         # ⛔ Journal it. Gramps' own undo is a process-local list discarded on
@@ -987,6 +992,7 @@ def _write_after_backup(
                 totals_before=totals,
                 edited=result.get("edited"),
                 edits=result.get("edits"),
+                deleted=result.get("deleted"),
             )
             completed["commits"] = commits
             if record.proposal_id is not None:
@@ -1027,6 +1033,9 @@ def _write_after_backup(
         # ⭐ ``edited`` rides on the ended record only when the write edited
         # something, so every other ended record is exactly what it was.
         edited_fields = {"edited": result["edited"]} if result.get("edited") else {}
+        # ⭐ ``deleted`` likewise (plan G4): Gramps IDs only, never a value.
+        if result.get("deleted"):
+            edited_fields["deleted"] = result["deleted"]
         record(
             outcomes.state_for(commits),
             created=result["created"],

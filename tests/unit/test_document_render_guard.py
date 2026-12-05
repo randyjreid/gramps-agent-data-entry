@@ -1140,3 +1140,65 @@ def test_an_edit_value_carrying_a_guarded_character_never_reaches_the_dialog(
 def test_the_edit_matrix_control_a_clean_edit_renders() -> None:
     for edit in _EDIT_EXAMPLES.values():
         assert document.EDITING_HEADING in _edit_render(edit)
+
+
+# ---------------------------------------------------------------------------
+# The LINK_KEYS matrix (plan G4): every value a link edit renders, every guarded
+# character. ⛔ Added beside the EDIT_KEYS matrix above, never into it: the link
+# fields have their own table.
+# ---------------------------------------------------------------------------
+
+_LINK_EXAMPLES: dict[str, dict[str, Any]] = dict(
+    share_event=dict(id="x1", gramps_id="I7001", field="share_event", event="E7001", role="Aide"),
+    remove_event=dict(
+        id="x1", gramps_id="I7001", field="remove_event", event="E7001", matched="a" * 64
+    ),
+    delete_event=dict(id="x1", gramps_id="E7001", field="delete_event", matched="b" * 64),
+)
+
+_LINK_RENDERED_KEYS: dict[str, tuple[str, ...]] = dict(
+    share_event=("event", "role"),
+    remove_event=("event",),
+    delete_event=("gramps_id",),
+)
+"""The link keys whose value the dialog can print: the event's Gramps ID when the
+tree's display is not to hand, a share's role, and a delete's heading."""
+
+
+def _link_render(edit: dict[str, Any]) -> str:
+    parsed = document.parse(dict(edits=[edit]), bound=True)
+    resolution = document.Resolution(
+        edits=(document.EditState("x1", edit["gramps_id"], edit["field"]),),
+    )
+    return document.preview(parsed, resolution)
+
+
+def test_the_link_matrix_covers_every_declared_link_field() -> None:
+    assert set(_LINK_EXAMPLES) == set(document.LINK_FIELDS) == set(_LINK_RENDERED_KEYS)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "key", "description"),
+    [
+        (field_name, key, description)
+        for field_name, keys in sorted(_LINK_RENDERED_KEYS.items())
+        for key in keys
+        for description in sorted(GUARDED)
+    ],
+)
+def test_a_link_value_carrying_a_guarded_character_never_reaches_the_dialog(
+    field_name: str, key: str, description: str
+) -> None:
+    """Refused at the door by ``parse``, or by the render guard: never shown."""
+    edit = copy.deepcopy(_LINK_EXAMPLES[field_name])
+    edit[key] = _injected(edit[key], GUARDED[description])
+    try:
+        _link_render(edit)
+    except (document.GraphInvalid, render_guard.UnrenderableTextError):
+        return
+    raise AssertionError(f"{field_name}.{key} carrying {description} reached the dialog")
+
+
+def test_the_link_matrix_control_a_clean_edit_renders() -> None:
+    for edit in _LINK_EXAMPLES.values():
+        assert document.EDITING_HEADING in _link_render(edit)
