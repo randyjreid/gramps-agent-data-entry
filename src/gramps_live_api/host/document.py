@@ -592,6 +592,24 @@ from ``/resolve``. ``remove_event`` is bound to the person's one public
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
+# -- M9: link a file already on disk (plan M9, gap G8) -------------------------
+
+MEDIA = "media"
+"""The top-level key ``propose_media`` adds beside the groups, as ``edits`` is."""
+
+MEDIA_KEYS: frozenset[str] = frozenset({"id", "path", "sha256", "attach_to", "description", "date"})
+"""⛔ **Exactly the keys one media entry accepts, as the AGENT sends it.** The
+``NODE_KEYS`` doctrine: anything else is refused by name. ``matched`` is the
+server's (``MATCHED``): refused in the agent's graph, required in the stored one."""
+
+MEDIA_REQUIRED = ("path", "sha256", "attach_to")
+
+MEDIA_TARGET_KINDS: tuple[str, ...] = ("citation", "event", "person")
+"""What a media entry may link to (plan M9; out of scope: family, place, source,
+note). ⛔ At least one target must be a citation (OQ-9)."""
+
+_SHA256 = re.compile(r"[0-9A-Fa-f]{64}")
+
 EDIT_LABELS: dict[str, str] = dict(
     given="given name",
     surname="surname",
@@ -843,10 +861,52 @@ class SourceAlreadyCited:
 
 
 @dataclass(frozen=True)
+class MediaState:
+    """What the TREE and the DISK say about one media entry (plan M9).
+
+    ⛔ **``problem`` is fixed text or a digest, never a path** (Y4): it reaches the
+    ended record and ``host.log`` through ``Resolution.refusal``. ``base`` and
+    ``full`` are the owner's dialog only; nothing agent-facing sends them.
+    """
+
+    local_id: str
+    problem: str | None = None
+    matched: str = ""
+    """The digest of the base path as Gramps resolves it: the binding (Y1)."""
+    stored: str = ""
+    """The path Gramps will store, relative to the base."""
+    base: str = ""
+    """⛔ The dialog only: the base path as Gramps resolves it."""
+    full: str = ""
+    """⛔ The dialog only: the file's full path."""
+    size: int = 0
+    sha256: str = ""
+    """Read from the file when this was resolved; equal to the proposal's or a problem."""
+    stored_date: str | None = None
+    """The date as Gramps stores it, from the writer's ``edit_date``. ⛔ Set only by
+    the plugin (OQ-13); ``None`` means no date or no verdict."""
+    mime: str = ""
+    """The MIME type, from the writer's ``media_mime``. ⛔ Set only by the plugin."""
+
+
+def media_message(pairs: Sequence[tuple[str, str]], *, stored: bool = False) -> str:
+    """⛔ The refusal for media entries. **ONE copy**, proposal and approval.
+
+    ``media 'm1': <the rule>.`` per entry, then what did not happen. ⛔ Each
+    reason is a fixed rule or a digest, never a path (plan Y4).
+    """
+    named = " ".join(f"media {local!r}: {reason}." for local, reason in pairs)
+    return named + (" Nothing was stored." if stored else " Nothing was written.")
+
+
+@dataclass(frozen=True)
 class Resolution:
     """Every requested node, looked up."""
 
     nodes: tuple[Resolved, ...] = ()
+
+    media: tuple[MediaState, ...] = ()
+    """One per media entry, in graph order (plan M9). Empty for a graph with none."""
 
     edits: tuple[EditState, ...] = ()
     """One per edit, in graph order. Empty for a graph with no ``edits``."""
@@ -951,6 +1011,10 @@ class Resolution:
         # missing, never as stale.
         if self.unappliable:
             return unappliable_message(self.unappliable)
+        # ⛔ M9: a media entry the tree or the disk refuses, after private and
+        # missing (a target that is not there is reported as missing).
+        if self.media_problems:
+            return media_message(self.media_problems)
         # ⛔ **After private and missing**, so neither is reported as something
         # milder: a citation that does not resolve cannot be "already cited".
         if self.already_cited:
@@ -983,6 +1047,14 @@ class Resolution:
             for edit in self.edits
             if edit.problem
         )
+
+    @property
+    def media_problems(self) -> tuple[tuple[str, str], ...]:
+        """``(media id, reason)`` for every media entry refused. ⛔ Path-free (Y4)."""
+        return tuple((state.local_id, state.problem) for state in self.media if state.problem)
+
+    def media_states(self) -> dict[str, MediaState]:
+        return {state.local_id: state for state in self.media}
 
     def by_local_id(self) -> dict[str, Resolved]:
         return {node.local_id: node for node in self.nodes}
@@ -1153,6 +1225,11 @@ class Graph:
     ⛔ **Operations, not nodes.** They never go through ``requested``,
     ``_claim_the_record`` or ``ATTACHABLE``; ``edit_targets`` names what they
     change."""
+    media: tuple[dict[str, Any], ...] = ()
+    """Files already on disk, each linked to records in this graph (plan M9).
+
+    ⛔ **Creations, not nodes.** A media entry is never requested, claimed or
+    attached to; its ``attach_to`` names citation, event and person nodes."""
 
     def as_dict(self) -> dict[str, Any]:
         """The graph as it arrived, for storing and for handing to the writer."""
@@ -1482,7 +1559,10 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     # the preview is entirely consistent about the nodes that survived.
     # ⭐ ``edits`` is the one top-level key that is not a node group (plan C2):
     # operations on records already in the tree, with their own key table.
-    unknown_groups = sorted(key for key in body if key not in GROUPS and key != "edits")
+    # ⭐ ``media`` likewise (plan M9): files already on disk, with their own keys.
+    unknown_groups = sorted(
+        key for key in body if key not in GROUPS and key != "edits" and key != MEDIA
+    )
     if unknown_groups:
         raise GraphInvalid(
             "the graph carries "
@@ -1501,6 +1581,16 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     families = _sequence(body, "families")
     notes = _sequence(body, "notes")
     edits = _sequence(body, "edits")
+    media = _sequence(body, MEDIA)
+    # ⛔ **One tool's operations per graph** (plan M9): ``propose_media`` refuses
+    # ``edits`` and every edit tool refuses ``media``, so a graph carrying both
+    # reached here only around them, and is refused rather than written half
+    # under each tool's rules.
+    if edits and media:
+        raise GraphInvalid(
+            "the graph carries both 'edits' and 'media'. Link files with propose_media "
+            "and change records with the edit tools, in separate proposals."
+        )
 
     source = body.get("source")
     if source is not None and not isinstance(source, dict):
@@ -1607,6 +1697,19 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
             raise GraphInvalid(f"the local id {local!r} is used more than once")
         known.add(local)
         kind_of[local] = "name" if edit.get("field") == ADD_NAME else "edit"
+
+    # ⭐ **A media entry's id lives in the same namespace** (plan M9), so a
+    # collision with a node or an edit is refused like any other.
+    for index, entry in enumerate(media):
+        local = entry.get("id")
+        if not local:
+            raise GraphInvalid(f"media[{index}] needs an 'id', like every other entry")
+        if not isinstance(local, str):
+            raise GraphInvalid(f"the id {local!r} in 'media' must be a string")
+        if local in known:
+            raise GraphInvalid(f"the local id {local!r} is used more than once")
+        known.add(local)
+        kind_of[local] = MEDIA
 
     def check(where: str, referenced: Any, *, must_be: str | None = None) -> None:
         """A reference must exist, and where the writer needs one kind, BE it.
@@ -1849,6 +1952,12 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
                     "record. A note cannot be attached to an edit; attach it to the "
                     "person instead."
                 )
+            # ⛔ M9: nor to a media entry, which the writer gives no note.
+            if kind_of.get(target) == MEDIA:
+                raise GraphInvalid(
+                    f"a note attaches to {target!r}, which is a media entry. A note "
+                    "cannot be attached to a linked file; attach it to the citation."
+                )
 
     # ⛔ A ``gramps_id`` on a kind that is always created would be silently
     # ignored, and a field that is silently ignored is a field somebody relies
@@ -1940,8 +2049,14 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     #
     # ⭐ **Skipped for a READ.** ``/resolve`` and ``resolve_nodes`` ask what ids
     # point at, and an edge-less attached citation is a valid lookup there.
+    #
+    # ⛔ M9: the media entries' shape FIRST, so the set below only ever reads a
+    # checked ``attach_to``.
+    _check_media(media, kind_of, bound=bound)
     if writes:
         noted = {target for one_note in notes for target in (one_note.get("attach_to") or [])}
+        # ⭐ M9: an existing citation a media entry links to reaches something.
+        noted |= {target for entry in media for target in (entry.get("attach_to") or [])}
         for one_citation in citations:
             if not one_citation.get("gramps_id") or one_citation.get("attach_to"):
                 continue
@@ -1994,9 +2109,11 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
     # putting a record in front of the owner that had nothing to do with the
     # proposal.
     # ⭐ A non-empty ``edits`` is a committed change by itself (plan C2).
+    # ⭐ M9: a non-empty ``media`` is one too: every entry creates a Media.
     if (
         writes
         and not edits
+        and not media
         and not _writes_anything(
             (
                 ("people", people),
@@ -2027,7 +2144,98 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
         notes=notes,
         raw=body,
         edits=edits,
+        media=media,
     )
+
+
+def media_lexical_key(path: str) -> str:
+    """One path's spelling for the in-graph duplicate check: both separators, no
+    case, no ``.`` parts. ⚠️ Lexical only; ``resolve_nodes`` also compares the
+    resolved files, which catches a relative and a full spelling of one file."""
+    parts = [part for part in re.split(r"[\\/]", path) if part not in ("", ".")]
+    return "/".join(part.casefold() for part in parts)
+
+
+def _check_media(media: Sequence[dict[str, Any]], kind_of: dict[str, str], *, bound: bool) -> None:
+    """⛔ Every media entry's shape (plan M9, M1). Specific before general.
+
+    Exactly ``MEDIA_KEYS`` (``matched`` only when bound, and then required);
+    ``path`` a non-empty string, ``sha256`` 64 hex digits, ``attach_to`` local
+    ids of citation, event or person nodes with at least one citation (OQ-9);
+    ``description`` and ``date`` non-empty strings when present. Two entries
+    with one path or one ``sha256`` are refused, naming both.
+    """
+    by_path: dict[str, str] = {}
+    by_digest: dict[str, str] = {}
+    for index, entry in enumerate(media):
+        local = str(entry.get("id"))
+        where = f"media[{index}] (id {local!r})"
+        if MATCHED in entry and not bound:
+            raise GraphInvalid(
+                f"{where} carries 'matched', which only the server sets. Leave it out."
+            )
+        allowed = MEDIA_KEYS | ({MATCHED} if bound else frozenset())
+        unknown = sorted(key for key in entry if key not in allowed)
+        if unknown:
+            raise GraphInvalid(
+                f"{where} carries "
+                + ("keys " if len(unknown) > 1 else "a key ")
+                + ", ".join(repr(key) for key in unknown)
+                + ", which 'media' does not accept. 'media' accepts: "
+                + ", ".join(repr(key) for key in sorted(MEDIA_KEYS))
+                + "."
+            )
+        missing = [key for key in MEDIA_REQUIRED if key not in entry]
+        if missing:
+            raise GraphInvalid(f"{where} needs " + ", ".join(repr(key) for key in missing) + ".")
+        path = entry["path"]
+        if not isinstance(path, str) or not path.strip():
+            raise GraphInvalid(f"{where}'s 'path' must be a non-empty string.")
+        digest = entry["sha256"]
+        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            raise GraphInvalid(f"{where}'s 'sha256' must be the file's SHA-256, 64 hex digits.")
+        for optional in ("description", "date"):
+            if optional in entry and (
+                not isinstance(entry[optional], str) or not entry[optional].strip()
+            ):
+                raise GraphInvalid(
+                    f"{where}'s {optional!r} must be a non-empty string; leave it out for none."
+                )
+        if bound:
+            matched = entry.get(MATCHED)
+            if not isinstance(matched, str) or not _DIGEST.fullmatch(matched):
+                raise GraphInvalid(f"{where} has no server binding ('matched'). Propose it again.")
+        targets = entry["attach_to"]
+        if not isinstance(targets, list) or not targets:
+            raise GraphInvalid(
+                f"{where}'s 'attach_to' must be a non-empty list of local ids, at least "
+                "one of them a citation."
+            )
+        for target in targets:
+            if not isinstance(target, str) or target not in kind_of:
+                raise GraphInvalid(f"{where} refers to {target!r}, which is not in this graph")
+            if kind_of[target] not in MEDIA_TARGET_KINDS:
+                raise GraphInvalid(
+                    f"{where} links to {target!r}, which is a {kind_of[target]}. A file "
+                    "can be linked only to a " + ", ".join(MEDIA_TARGET_KINDS) + "."
+                )
+        if not any(kind_of[target] == "citation" for target in targets):
+            raise GraphInvalid(
+                f"{where} names no citation in 'attach_to'. A linked file is evidence, "
+                "so at least one target must be the citation it supports."
+            )
+        key = media_lexical_key(path)
+        if key in by_path:
+            raise GraphInvalid(
+                f"media {by_path[key]!r} and {local!r} name one path. One entry per file."
+            )
+        by_path[key] = local
+        lowered = digest.lower()
+        if lowered in by_digest:
+            raise GraphInvalid(
+                f"media {by_digest[lowered]!r} and {local!r} give one sha256. One entry per file."
+            )
+        by_digest[lowered] = local
 
 
 def _edit_where(index: int, edit: dict[str, Any]) -> str:
@@ -3289,6 +3497,78 @@ def _edit_lines(edit: dict[str, Any], state: EditState | None, attached_to: Any)
     raise GraphInvalid(f"internal: no dialog line for the edit field {field_name!r}")
 
 
+MEDIA_HEADING = "LINKING FILES ALREADY ON THIS COMPUTER (nothing is copied, moved or changed)"
+MEDIA_NOT_READ = "(not read from the file: no check was made)"
+
+
+def media_targets(entry: dict[str, Any]) -> list[str]:
+    """An entry's ``attach_to``, each local id once, first occurrence first.
+
+    ⛔ **The writer's order and dedup** (``_attachment_targets`` through
+    ``_unique``), so the dialog names each link the write makes, once."""
+    return list(dict.fromkeys(str(target) for target in entry.get("attach_to") or []))
+
+
+def _size_shown(size: int) -> str:
+    return f"{size:,} bytes"
+
+
+def _media_lines(
+    graph: Graph, states: dict[str, MediaState], named_node: Callable[[Any], str]
+) -> list[str]:
+    """The dialog's LINKING FILES section (plan M9, M7). ⛔ Every entry and every edge.
+
+    The digest line appears only when the file was read and matched; a state
+    the dialog was built without says so rather than implying a check.
+    """
+    out = [MEDIA_HEADING]
+    base = next((state.base for state in states.values() if state.base), "")
+    out.extend(_wrap("media folder: " + (base or "(not read from the tree)"), "  "))
+    out.append("")
+    for entry in graph.media:
+        local = str(entry.get("id"))
+        state = states.get(local)
+        stored = state.stored if state is not None and state.stored else str(entry.get("path"))
+        out.extend(_wrap(f"+ Media (new)  {stored}", "  "))
+        if state is not None and state.full:
+            out.extend(_wrap("full path: " + state.full, "        "))
+        facts = []
+        if state is not None and state.mime:
+            facts.append("type " + state.mime)
+        if state is not None and state.size:
+            facts.append(_size_shown(state.size))
+        if entry.get("date"):
+            if state is not None and state.stored_date is not None:
+                facts.append(f"date {state.stored_date} (as Gramps stores it)")
+            else:
+                facts.append(f'date "{entry.get("date")}" (not yet read by Gramps)')
+        if facts:
+            out.extend(_wrap("; ".join(facts), "        "))
+        title = str(entry.get("description") or stored.replace("\\", "/").split("/")[-1])
+        out.extend(_wrap("title: " + title, "        "))
+        if state is not None and state.sha256 and not state.problem:
+            # ⭐ The digest on a line of its own, never wrapped: 64 hex digits
+            # broken across two lines cannot be compared at a glance.
+            out.extend(
+                _wrap(
+                    "SHA-256, read from the file when this dialog was built and "
+                    "matching the proposal; read again before writing:",
+                    "        ",
+                )
+            )
+            out.append("          " + state.sha256)
+        else:
+            out.extend(_wrap(MEDIA_NOT_READ, "        "))
+        out.extend(
+            _wrap(
+                "linked to: " + "; ".join(named_node(target) for target in media_targets(entry)),
+                "        ",
+            )
+        )
+        out.append("")
+    return out
+
+
 def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     """Everything that would be written, in plain readable text.
 
@@ -3518,6 +3798,12 @@ def preview(graph: Graph, resolution: Resolution | None = None) -> str:
     out.append("THIS IS WHAT WOULD BE WRITTEN TO YOUR TREE")
     out.append("=" * 62)
     out.append("")
+
+    # ⭐ M9: the files FIRST, one block per entry in graph order, each naming
+    # every record it is linked to once, in the order the writer links them.
+    # A graph with no media renders nothing here.
+    if graph.media:
+        out.extend(_media_lines(graph, (resolution or Resolution()).media_states(), named_node))
 
     # ⛔ **EDITING EXISTING renders FIRST** (plan C2, E4): a change to a record
     # already in the tree is the part of a proposal most worth reading. Each
@@ -4088,6 +4374,28 @@ def caller_preview(graph: Graph) -> str:
     creating_source = graph.source if graph.source and not graph.source.get("gramps_id") else None
 
     out: list[str] = []
+    # ⭐ M9: the files FIRST, from the graph alone: the caller's own path and
+    # digest, and each target by Gramps ID or local id. ⛔ No base path, which
+    # is never sent to the caller.
+    if graph.media:
+        targets_of = _caller_media_targets(graph)
+        out.append("LINKING FILES (nothing is copied, moved or changed on disk)")
+        for entry in graph.media:
+            out.append(
+                f"  {entry.get('id')}  {entry.get('path')}  sha256 "
+                f"{str(entry.get('sha256')).lower()}"
+            )
+            out.append(f"      -> {targets_of(entry)}")
+            if entry.get("date"):
+                # ⛔ Provisional, and it says so (OQ-13), as an edit's date does.
+                out.append(
+                    f'      date: requested "{entry.get("date")}" (NOT the stored form: '
+                    "Gramps reads it at approval; a date it cannot read is refused)"
+                )
+        out.append(
+            "  (the dialog shows each record and the file's full path, and reads the file again)"
+        )
+        out.append("")
     # ⭐ The edits FIRST, from the graph alone: Gramps ID, field, was -> now, and
     # no name looked up (plan C2). The dialog shows who each record is.
     if graph.edits:
@@ -4234,6 +4542,28 @@ def _caller_citation_targets(graph: Graph) -> Callable[[dict[str, Any]], str]:
     return targets_of
 
 
+def _caller_media_targets(graph: Graph) -> Callable[[dict[str, Any]], str]:
+    """A function naming one media entry's targets from the graph alone (plan M9).
+
+    ``<kind> <gramps_id>`` for an existing record, ``<kind> <local id> (new)``
+    for one this graph creates; each once, in the writer's order."""
+    named: dict[Any, str] = {}
+    for group in ("people", "events", "citations"):
+        kind = ATTACHABLE[group]
+        for entry in _entries(graph, group):
+            local = entry.get("id")
+            named[local] = (
+                f"{kind} {entry['gramps_id']}"
+                if entry.get("gramps_id")
+                else f"{kind} {local} (new)"
+            )
+
+    def targets_of(entry: dict[str, Any]) -> str:
+        return ", ".join(named.get(target, str(target)) for target in media_targets(entry))
+
+    return targets_of
+
+
 def _caller_edit_line(edit: dict[str, Any]) -> str:
     """One edit as the CALLER's preview names it, from the graph alone."""
     field_name = str(edit.get("field"))
@@ -4305,7 +4635,7 @@ def _caller_place_name(graph: Graph, local: Any) -> str:
     return str(local)
 
 
-CREATABLE = ("people", "events", "places", "families", "citations", "notes", "sources")
+CREATABLE = ("people", "events", "places", "families", "citations", "notes", "sources", "media")
 """Every kind ``writer.write`` can create. ⛔ **One list, and the summary derives
 from it**, because two tallies drift and one cannot."""
 
@@ -4343,6 +4673,9 @@ def summary(graph: Graph) -> str:
         parts.append("1 source")
     if graph.edits:
         parts.append(f"{len(graph.edits)} edits")
+    # ⭐ M9: only for a graph that links files, so every other summary is unchanged.
+    if graph.media:
+        parts.append(f"{len(graph.media)} media")
     return ", ".join(parts)
 
 

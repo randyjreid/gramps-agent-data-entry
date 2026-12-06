@@ -44,7 +44,7 @@ runs the same application with no single-instance lock.
 _INSTALL_GLOB = "GrampsAIO64-*"
 """How the Windows all-in-one installer names its directory under Program Files."""
 
-_KEYS = frozenset({"copy_path", "gramps_runtime"})
+_KEYS = frozenset({"copy_path", "gramps_runtime", "media_refused_folders"})
 """Every setting there is.
 
 ⛔ **``export_path`` is gone with the note flow.** It named a Gramps XML export
@@ -67,6 +67,9 @@ class Settings:
 
     copy_path: str | None
     runtime: str | None
+    media_refused_folders: str | None = None
+    """M9 (OQ-6): folder names, ``;``-separated, that no linked file may sit
+    below. ⛔ Read from the file only; the repository never names one."""
 
 
 def user_config_path(environ: Mapping[str, str], *, platform: str = sys.platform) -> Path:
@@ -90,6 +93,7 @@ def load(environ: Mapping[str, str], *, platform: str = sys.platform) -> Setting
     return Settings(
         copy_path=environ.get(ENV_COPY) or filed.get("copy_path"),
         runtime=environ.get(ENV_RUNTIME) or filed.get("gramps_runtime"),
+        media_refused_folders=filed.get("media_refused_folders"),
     )
 
 

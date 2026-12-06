@@ -557,3 +557,36 @@ def test_m7a_an_added_parent_reports_the_family_and_the_person_checked(
     assert answer["edited"] == {"families": ["F9001"]}
     assert "I9002" not in json.dumps(answer)
     assert "deleted" not in answer
+
+
+# ---------------------------------------------------------------------------
+# M9: ``created.media`` goes through ``/visible`` like every other created kind;
+# without ``media`` in ``COLLECTION_KINDS`` every ID in the answer is blanked.
+# ---------------------------------------------------------------------------
+
+
+def test_m9_created_media_is_reported_through_the_privacy_check(tmp_path: Path) -> None:
+    tools, tree, state = _tools(
+        tmp_path,
+        Host(
+            **{
+                "/document/progress": {"ok": True, "progress": None},
+                # O9002 has since been marked private: the host leaves it out.
+                "/visible": lambda body: {"ok": True, "ids": {"media": ["O9001"]}},
+            }
+        ),
+    )
+    _store(tree, ".claimed.json")
+    _journal(tree, created={"media": ["O9001", "O9002"]}, attached_to_existing={}, commits=3)
+    _ended(
+        state,
+        state="written",
+        journal=f"20261205T000000Z-abcd1234-{ID}-document",
+        journal_completed=True,
+        tree=str(tree),
+    )
+    answer = tools.document_status(ID)
+    assert answer["state"] == "written"
+    assert answer["created"] == {"media": ["O9001"]}
+    assert "O9002" not in json.dumps(answer)
+    assert outcomes.COLLECTION_KINDS["media"] == "media"

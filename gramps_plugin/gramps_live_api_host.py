@@ -216,9 +216,9 @@ def _present(dbstate, uistate, graph, proposal_id=None):
         # adjacent to the rendering it feeds.
         from gramps_live_api.host import accessor
 
-        # ⚠️ The keyword is passed only for a graph with edits, so a graph
-        # without them makes the exact call it always made.
-        if parsed.edits:
+        # ⚠️ The keyword is passed only for a graph with edits or media (M9), so
+        # a graph with neither makes the exact call it always made.
+        if parsed.edits or parsed.media:
             resolution = accessor.resolve_nodes(graph, bound=True)
         else:
             resolution = accessor.resolve_nodes(graph)
@@ -256,6 +256,18 @@ def _present(dbstate, uistate, graph, proposal_id=None):
         # with edits, so every other graph takes the path it always took.
         if parsed.edits:
             resolution, refused, reason = _with_edit_dates(resolution, parsed, writer)
+            if refused is not None:
+                note("ERROR", "document: refusing: " + refused)
+                record("refused", reason, detail=refused)
+                writer.tell(uistate, "Nothing was written", refused)
+                return
+
+        # ⛔ M9: each linked file's date and MIME type are the WRITER'S (OQ-13),
+        # obtained before the backup; a date Gramps reads only as text refuses.
+        # Only for a graph with media, so every other graph takes the path it
+        # always took. ⛔ No path in the refusal (Y4).
+        if parsed.media:
+            resolution, refused, reason = _with_media_verdicts(resolution, parsed, writer)
             if refused is not None:
                 note("ERROR", "document: refusing: " + refused)
                 record("refused", reason, detail=refused)
@@ -459,6 +471,56 @@ def _with_edit_dates(resolution, parsed, writer):
         for state in resolution.edits
     )
     return dataclasses.replace(resolution, edits=edits), None, None
+
+
+def _with_media_verdicts(resolution, parsed, writer):
+    """``(resolution with each file's stored date and MIME type, refusal or None, reason)``.
+
+    ⭐ **The writer decides** (M9, OQ-13): the date through ``writer.edit_date``,
+    read strictly as an edit's is, so a date Gramps holds only as text refuses
+    (``date-unreadable``); the MIME type through ``writer.media_mime``, which is
+    what the write stores. ⛔ Neither message carries a value or a path.
+    """
+    from gramps_live_api.host import outcomes
+
+    by_id = {str(entry.get("id")): entry for entry in parsed.media}
+    states = []
+    for state in resolution.media:
+        entry = by_id.get(state.local_id) or {}
+        stored_date = None
+        if entry.get("date"):
+            try:
+                verdict = writer.edit_date(entry.get("date"))
+                stored_date = None if verdict is None else str(verdict)
+            except Exception:
+                stored_date = None
+            if stored_date is None:
+                return (
+                    resolution,
+                    f"media {state.local_id!r}: Gramps cannot read the date as a date, and "
+                    "a linked file refuses it rather than storing it as text. Nothing was "
+                    "written.",
+                    outcomes.DATE_UNREADABLE,
+                )
+        try:
+            mime = writer.media_mime(state.stored) if state.stored else ""
+        except Exception:
+            mime = ""
+        states.append(dataclasses.replace(state, stored_date=stored_date, mime=mime))
+    return dataclasses.replace(resolution, media=tuple(states)), None, None
+
+
+def _media_refused_setting():
+    """The owner's ``media_refused_folders`` (M9, OQ-6), or the writer's "not
+    given" marker when the configuration cannot be read, which refuses every entry."""
+    import gramps_live_api_writer as writer
+
+    try:
+        from gramps_live_api import config
+
+        return config.load(os.environ).media_refused_folders
+    except Exception:
+        return writer.REFUSED_NOT_GIVEN
 
 
 def _take_backup(tree_dir, note):
@@ -897,6 +959,22 @@ def _write_after_backup(
                 writer.tell(uistate, "Nothing was written", str(stale))
                 return False
 
+        # ⛔ M9: every linked file re-read by the WRITER after the dialog and
+        # before the intent record (plan Q1, point 3): base digest, every path
+        # and file rule, the SHA-256, duplicates. A refusal here is pre-write,
+        # so the ``finally`` discards the backup. ⛔ The message names the entry
+        # and the rule, never a path (Y4). Only for a graph with media.
+        media_refused = None
+        if parsed.media:
+            media_refused = _media_refused_setting()
+            try:
+                writer.media_befores(dbstate, graph, media_refused)
+            except writer.StaleMedia as stale:
+                note("ERROR", "document: refused after the dialog: " + str(stale))
+                record("refused", outcomes.STALE, detail=str(stale))
+                writer.tell(uistate, "Nothing was written", str(stale))
+                return False
+
         approved = document.preview(parsed, resolution)
 
         # ⛔ THE BACKUP MAPPING IS WRITTEN BEFORE THE TRANSACTION, and a failure
@@ -941,7 +1019,12 @@ def _write_after_backup(
         # did. Everything above this line is a genuine pre-write exit; nothing
         # below it is.
         write_attempted = True
-        result = writer.write(dbstate, graph)
+        # ⚠️ ``media_refused`` only for a graph with media, so every other graph
+        # makes the exact call it always made.
+        if parsed.media:
+            result = writer.write(dbstate, graph, media_refused=media_refused)
+        else:
+            result = writer.write(dbstate, graph)
         # ⛔ Summarised HERE, from what the write actually created. The writer
         # cannot do it: importing the host package would make it host code and
         # forbid it the database access it exists for.

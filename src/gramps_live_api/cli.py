@@ -374,6 +374,8 @@ HOST_MODULES = (
     "host.httpd",
     "host.log",
     "host.mainthread",
+    # ⚠️ The M9 media rules: ``host.accessor`` checks every linked file with them.
+    "host.media",
     "host.outcomes",
     "host.paths",
     "host.reads",

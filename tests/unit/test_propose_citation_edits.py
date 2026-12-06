@@ -237,7 +237,7 @@ def test_the_description_names_each_from_kind() -> None:
 
 def test_propose_citation_edits_is_in_the_surface() -> None:
     assert "propose_citation_edits" in mcp_server.TOOL_NAMES
-    assert len(mcp_server.TOOL_NAMES) == 25
+    assert len(mcp_server.TOOL_NAMES) == 26
 
 
 def test_the_getting_started_prompt_names_propose_citation_edits() -> None:

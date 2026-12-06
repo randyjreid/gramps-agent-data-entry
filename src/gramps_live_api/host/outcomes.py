@@ -457,5 +457,6 @@ COLLECTION_KINDS = {
     "citations": "citation",
     "notes": "note",
     "sources": "source",
+    "media": "media",
 }
 """The writer's collection names, to the kinds ``accessor.visible_ids`` checks."""

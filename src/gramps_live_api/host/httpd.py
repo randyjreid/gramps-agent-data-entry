@@ -533,11 +533,27 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 ],
             }
 
+        # ⭐ M9: each media entry's verdict, only for a graph that links files, so
+        # every other answer is unchanged. ``problem`` is a fixed rule or a
+        # digest; ``matched`` is the base path's digest, which the proposing tool
+        # writes into the stored graph. ⛔ Never a path, and never the base.
+        media_answer: dict[str, Any] = {}
+        if graph.media:
+            media_answer = {
+                "media": [
+                    {"id": state.local_id, "problem": state.problem}
+                    if state.problem
+                    else {"id": state.local_id, "matched": state.matched}
+                    for state in resolution.media
+                ]
+            }
+
         self._respond(
             HTTPStatus.OK,
             {
                 **edit_answer,
                 **sourced_answer,
+                **media_answer,
                 "ok": True,
                 "nodes": [
                     {

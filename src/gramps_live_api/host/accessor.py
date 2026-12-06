@@ -32,8 +32,9 @@ import re
 import sqlite3
 import typing
 
+from gramps_live_api import config
 from gramps_live_api.core import _event_slot_names
-from gramps_live_api.host import document, log, mainthread, reads, status
+from gramps_live_api.host import document, log, mainthread, media, reads, status
 
 # ⚠️ Every import here is a MODULE, including ``typing``. Rule 2 above is
 # checked with no exemption list, and ``from typing import Any`` would need one
@@ -736,8 +737,16 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
     defeat the only check there is.
 
     ⚠️ **What one call reads, on the main thread** (R8's accepted risk 4 caps what
-    one ``idle_add`` callback may do). **No call iterates a table of the tree.**
-    Every database read is one of:
+    one ``idle_add`` callback may do). **No call iterates a table of the tree,
+    with ONE stated exception:** a graph that links files (``media``, plan M9)
+    walks the media table once, in ``_media_held``, because Gramps indexes media
+    by description and Gramps ID only and a duplicate by path or digest cannot be
+    found otherwise (OQ-4). ``tests/unit/test_media_resolution.py`` walks this
+    module's syntax and fails if any other ``iter_*`` call is reachable from here.
+    That graph also reads files from disk: ``lstat`` and a listing for each name
+    below the media base path, and one read of each file of at most
+    ``media.MEDIA_MAX_BYTES`` (``_media_states``). Every other database read is
+    one of:
 
     - a lookup by Gramps ID of a record the graph names: a node with a
       ``gramps_id``, an edit's target, the event, child or record a link or
@@ -777,7 +786,12 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
             + tuple(
                 document.Resolved(r.local_id, r.gramps_id, r.kind, found=False, purpose="edit")
                 for r in document.edit_targets(parsed) + document.link_targets(parsed)
-            )
+            ),
+            # ⛔ M9: with no tree there is no base path, so no file is checked.
+            media=tuple(
+                document.MediaState(str(entry.get("id")), problem=media.NOT_CHECKED)
+                for entry in parsed.media
+            ),
         )
     database = _DBSTATE.db
     found: list[document.Resolved] = []
@@ -836,6 +850,7 @@ def resolve_nodes(graph: dict[str, typing.Any], *, bound: bool = False) -> docum
         already_cited=_already_cited(parsed, found, gated),
         already_sourced=_already_sourced(database, parsed, found, gated),
         edits=_edit_states(database, parsed, targets, bound=bound),
+        media=_media_states(database, parsed, bound=bound),
     )
 
 
@@ -2559,6 +2574,11 @@ def _by_gramps_id(database: typing.Any, kind: str, gramps_id: str) -> tuple[bool
             # an edit reaches it here so a private note is refused by name.
             obj = database.get_note_from_gramps_id(gramps_id)
             return obj is not None, _public(obj)
+        if kind == "media":
+            # ⭐ M9: for ``read_record`` and ``visible_ids`` only. A media object
+            # is never attached to; a private one is refused by name.
+            obj = database.get_media_from_gramps_id(gramps_id)
+            return obj is not None, _public(obj)
     except Exception:
         return False, None
     return False, None
@@ -2668,11 +2688,272 @@ def _display_of(database: typing.Any, kind: str, obj: typing.Any) -> str:
             # cut at 200 characters. For ``read_record`` only.
             text = " ".join((obj.get() or "").split())
             return text[:200] + ("..." if len(text) > 200 else "")
+        if kind == "media":
+            # ⭐ M9: its title as Gramps holds it, else the file name. Never a
+            # full path (OQ-11).
+            return str(obj.get_description() or "") or _media_path_shown(obj)[0]
     except Exception:
         # A display string is not worth failing a lookup over. The id resolved;
         # that is the load-bearing fact.
         return "(could not read its name)"
     return ""
+
+
+# ---------------------------------------------------------------------------
+# M9: linking a file already on disk. The rules are ``media``'s; this is where
+# they meet the tree.
+# ---------------------------------------------------------------------------
+
+MEDIA_UNREADABLE = object()
+"""The refused-folder setting when the configuration cannot be read: every
+media entry is then refused (OQ-6)."""
+
+
+def _media_environment() -> tuple[media.FileSystem, str, typing.Any]:
+    """The disk, the path flavour and the owner's refused-folder setting.
+
+    ⭐ One seam, so a test supplies a disk with a junction, a hard link and a
+    cloud placeholder in it. ⛔ An unreadable configuration answers
+    ``MEDIA_UNREADABLE``, never ``None``: no list is not an empty list.
+    """
+    try:
+        refused: typing.Any = config.load(os.environ).media_refused_folders
+    except Exception:
+        refused = MEDIA_UNREADABLE
+    return media.real_file_system(), ("nt" if os.name == "nt" else "posix"), refused
+
+
+def _media_path_shown(obj: typing.Any) -> tuple[str, bool]:
+    """``(path as shown, absolute)``: a relative stored path in full, an absolute one
+    as its file name only (OQ-11), so a read never carries a full path."""
+    stored = str(obj.get_path() or "")
+    absolute = bool(re.match(r"[A-Za-z]:[\\/]", stored) or stored.startswith(("/", "\\")))
+    if absolute:
+        return re.split(r"[\\/]", stored)[-1], True
+    return stored, False
+
+
+def _media_sha256(obj: typing.Any) -> str:
+    """The SHA-256 a PUBLIC ``SHA-256`` attribute holds, ``""`` for none."""
+    for raw in obj.get_attribute_list() or []:
+        attribute = _public(raw)
+        if attribute is None:
+            continue
+        if str(attribute.get_type()) == media.SHA256_ATTRIBUTE:
+            return str(attribute.get_value() or "").lower()
+    return ""
+
+
+def _media_held(
+    database: typing.Any, base: media.Base, flavour: str
+) -> list[tuple[str, str, str, str]]:
+    """``(identity, md5, sha256, public Gramps ID or "")`` for every media in the tree.
+
+    ⛔ **The ONE table walk ``resolve_nodes`` makes** (plan M9, OQ-4): Gramps
+    indexes media by description and Gramps ID only, so a duplicate by path or
+    digest cannot be found any other way. Run once per call, only for a graph
+    that links files. A private media object, or a match through a private
+    attribute, carries no Gramps ID, so a refusal it causes names nothing.
+    """
+    held: list[tuple[str, str, str, str]] = []
+    # ⛔ No per-record ``except``: a media object that cannot be read raises to
+    # ``_media_states``, which refuses (fails closed) rather than skipping it.
+    for raw in database.iter_media():
+        visible = _public(raw)
+        identity = media.held_identity(raw.get_path(), base, flavour) or ""
+        md5 = str(raw.get_checksum() or "").lower()
+        digests: list[tuple[str, bool]] = []
+        for raw_attribute in raw.get_attribute_list() or []:
+            attribute = _public(raw_attribute)
+            shown = attribute if attribute is not None else raw_attribute
+            if str(shown.get_type()) == media.SHA256_ATTRIBUTE:
+                digests.append((str(shown.get_value() or "").lower(), attribute is not None))
+        named = str(visible.get_gramps_id()) if visible is not None else ""
+        held.append((identity, md5, "", named))
+        for digest, public in digests:
+            held.append(("", "", digest, named if public else ""))
+    return held
+
+
+def _media_states(
+    database: typing.Any, parsed: document.Graph, *, bound: bool
+) -> tuple[document.MediaState, ...]:
+    """One ``MediaState`` per media entry: the base, every path and file rule, the
+    digest, and the duplicates (plan M9). ⛔ **Never raises**, and no exception's
+    text reaches a problem (Y4): every failure is a fixed rule."""
+    if not parsed.media:
+        return ()
+    locals_ = [str(entry.get("id")) for entry in parsed.media]
+    try:
+        files, flavour, refused_raw = _media_environment()
+        refused = media.refused_names(refused_raw, flavour)
+        base = media.resolve_base(database.get_mediapath(), flavour)
+    except media.MediaRefused as refusal:
+        return tuple(document.MediaState(local, problem=refusal.rule) for local in locals_)
+    except Exception:
+        return tuple(document.MediaState(local, problem=media.NOT_CHECKED) for local in locals_)
+
+    states: list[document.MediaState] = []
+    held: list[tuple[str, str, str, str]] | None = None
+    seen: dict[str, str] = {}
+    for entry in parsed.media:
+        local = str(entry.get("id"))
+        wanted = str(entry.get("sha256") or "").lower()
+        try:
+            if bound and entry.get(document.MATCHED) != base.digest:
+                raise media.MediaRefused(media.BASE_CHANGED)
+            parts = media.relative_parts(entry.get("path"), base, flavour)
+            facts = media.check_file(base, parts, flavour, files, refused=refused)
+        except media.MediaRefused as refusal:
+            states.append(document.MediaState(local, problem=refusal.rule, matched=base.digest))
+            continue
+        except Exception:
+            states.append(
+                document.MediaState(local, problem=media.NOT_CHECKED, matched=base.digest)
+            )
+            continue
+        problem: str | None = None
+        if facts.sha256 != wanted:
+            problem = (
+                f"the file changed after it was proposed (SHA-256 now {facts.sha256}, "
+                f"proposed {wanted})"
+                if bound
+                else f"the file's SHA-256 is {facts.sha256}, the proposal says {wanted}"
+            )
+        identity = media.full_identity(base, parts, flavour)
+        if problem is None and (identity in seen or facts.sha256 in seen.values()):
+            problem = media.SAME_FILE
+        seen[identity] = facts.sha256
+        if problem is None:
+            try:
+                if held is None:
+                    held = _media_held(database, base, flavour)
+                matches = [
+                    named
+                    for held_identity, md5, digest, named in held
+                    if (held_identity and held_identity == identity)
+                    or (md5 and md5 == facts.md5)
+                    or (digest and digest == facts.sha256)
+                ]
+            except Exception:
+                matches, problem = [], media.NOT_CHECKED
+            if matches:
+                public = next((named for named in matches if named), "")
+                problem = f"{media.ALREADY_HELD} as {public}" if public else media.ALREADY_HELD
+        states.append(
+            document.MediaState(
+                local,
+                problem=problem,
+                matched=base.digest,
+                stored=media.stored_path(parts),
+                base=base.resolved,
+                full=media.full_path(base, parts),
+                size=facts.size,
+                sha256=facts.sha256,
+            )
+        )
+    return tuple(states)
+
+
+def _media_referrers(database: typing.Any, obj: typing.Any) -> reads.Found:
+    """Every record linking this media object that may be shown (plan M9, Y3).
+
+    ⛔ ``find_backlink_handles`` does not check a reference's privacy, so this
+    does, for every backlink class: a Person, Family, Event, Place, Source or
+    Citation is listed only when it is public AND holds a public ``MediaRef`` to
+    this object; a Note only when it is public. Anything else -- another class,
+    a private record, a private reference, a failed fetch -- is left out, never
+    named and never counted.
+    """
+    handle = obj.get_handle()
+    rows: list[tuple[bool, reads.Match]] = []
+    for class_name, held in database.find_backlink_handles(handle):
+        holder: typing.Any = None
+        try:
+            if class_name == "Person":
+                holder = _public(database.get_person_from_handle(held))
+            elif class_name == "Family":
+                holder = _public(database.get_family_from_handle(held))
+            elif class_name == "Event":
+                holder = _public(database.get_event_from_handle(held))
+            elif class_name == "Place":
+                holder = _public(database.get_place_from_handle(held))
+            elif class_name == "Source":
+                holder = _public(database.get_source_from_handle(held))
+            elif class_name == "Citation":
+                holder = _public(database.get_citation_from_handle(held))
+            elif class_name == "Note":
+                note = _public(database.get_note_from_handle(held))
+                if note is not None:
+                    rows.append((False, reads.Match(str(note.get_gramps_id()), "note")))
+                continue
+            else:
+                continue
+            if holder is None:
+                continue
+            linked = False
+            for ref in holder.get_media_list() or []:
+                # ⛔ The REFERENCE's own privacy (Y3), read before it is followed.
+                if _public(ref) is not None and ref.ref == handle:
+                    linked = True
+                    break
+            if not linked:
+                continue
+        except Exception:
+            continue
+        kind = class_name.lower()
+        rows.append(
+            (False, reads.Match(str(holder.get_gramps_id()), _display_of(database, kind, holder)))
+        )
+    return reads.bound(rows)
+
+
+def _citation_media_of(database: typing.Any, citation: typing.Any) -> reads.Found:
+    """A citation's media, in its own order (plan M9, Y3).
+
+    ⛔ Only a PUBLIC ``MediaRef`` to a PUBLIC media object is listed; anything
+    else is left out and not counted. No file is read: the digest is the one the
+    tree holds."""
+    rows: list[tuple[bool, reads.Match]] = []
+    for ref in citation.get_media_list() or []:
+        if _public(ref) is None:
+            continue
+        held = _public(database.get_media_from_handle(ref.ref))
+        if held is None:
+            continue
+        path, absolute = _media_path_shown(held)
+        detail: dict[str, str | int | bool | reads.Found] = {
+            "path": path,
+            "description": str(held.get_description() or ""),
+            "sha256": _media_sha256(held),
+        }
+        if absolute:
+            detail["absolute"] = True
+        rows.append(
+            (
+                False,
+                reads.Match(
+                    str(held.get_gramps_id()), _display_of(database, "media", held), detail
+                ),
+            )
+        )
+    return reads.bound(rows)
+
+
+def _media_detail(obj: typing.Any) -> dict[str, str | int | bool]:
+    """A media object's own facts for ``read_record`` (plan M9). ⛔ No full path (OQ-11)."""
+    path, absolute = _media_path_shown(obj)
+    date = obj.get_date_object()
+    detail: dict[str, str | int | bool] = {
+        "path": path,
+        "mime": str(obj.get_mime_type() or ""),
+        "date": str(date) if date is not None and not date.is_empty() else "",
+        "sha256": _media_sha256(obj),
+        "checksum_md5": str(obj.get_checksum() or ""),
+    }
+    if absolute:
+        detail["absolute"] = True
+    return detail
 
 
 @mainthread.on_main_thread
@@ -3430,7 +3711,7 @@ def _event_display(event: typing.Any, place: str = "") -> str:
         return "(could not read the event)"
 
 
-RECORD_KINDS = ("person", "family", "event", "place", "source", "citation", "note")
+RECORD_KINDS = ("person", "family", "event", "place", "source", "citation", "note", "media")
 """Every kind ``read_record`` will look an ID up under.
 
 ⛔ **Pinned against ``_by_gramps_id``'s branches by test**, like ``NOTE_KINDS``
@@ -3439,7 +3720,7 @@ Prefixes are a per-tree preference and imported records keep their imported
 IDs, so ``S0036`` is looked up under every kind rather than assumed a source."""
 
 
-VISIBLE_KINDS = ("person", "family", "event", "place", "source", "citation", "note")
+VISIBLE_KINDS = ("person", "family", "event", "place", "source", "citation", "note", "media")
 """Every kind ``visible_ids`` will check an ID under -- one per collection the
 writer reports. ⛔ Pinned against ``_by_gramps_id``'s branches by test, like the
 other ``*_KINDS``."""
@@ -3593,6 +3874,26 @@ def _record_of(database: typing.Any, kind: str, obj: typing.Any) -> reads.Record
             gramps_id=gramps_id,
             display=display,
             detail={"text_sha256": _note_digest(obj)},
+        )
+    if kind == "citation":
+        # ⭐ M9: the citation's media, public reference to public media only.
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            sections=(("media", _citation_media_of(database, obj)),),
+        )
+    if kind == "media":
+        # ⭐ M9: path (a full one as its file name only), type, date, digests,
+        # and the records linking it (Y3).
+        return reads.Record(
+            found=True,
+            kind=kind,
+            gramps_id=gramps_id,
+            display=display,
+            detail=_media_detail(obj),
+            sections=(("referrers", _media_referrers(database, obj)),),
         )
     if kind == "place":
         # ⭐ Plan M8: the enclosing chain, BESIDE the display, which is unchanged
