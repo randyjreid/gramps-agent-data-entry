@@ -665,9 +665,10 @@ The graph is the propose_document graph plus "media", a list. Each entry has
    path for relative media paths"), or a full path inside it. REFUSED: a path
    outside it, any ".." part, a junction or symbolic link below the base
    path, a folder the owner has refused, and a file that is missing, empty,
-   over 100 MB, has a second name (a hard link) or a drive that cannot say,
-   or is marked cloud-only by its sync client (Google Drive for desktop marks
-   none). A refusal names the entry's id, never its path.
+   over 100 MB, has a second name (a hard link) or no count of its names
+   (unless on Windows its drive says it cannot hold hard links), or is marked
+   cloud-only by its sync client (Google Drive for desktop marks none). A
+   refusal names the entry's id, never its path.
  sha256: the file's SHA-256, 64 hex digits. The server reads the file and
    refuses if it differs, and reads it again before writing.
  attach_to: local ids of nodes in this graph, at least one a citation; the

@@ -525,11 +525,11 @@ sync client downloads a file kept online only.
   and `date`.
 - Refused: a path outside the base path or with a `..` part; a junction or symbolic link below the
   base path; a name that is not the folder's or file's own (a short `8.3` spelling, a trailing dot);
-  a file that is missing, empty, over 100 MB, has a second name (a hard link) or a drive that
-  cannot say, or is marked cloud-only by its sync client (Google Drive for desktop marks none); a
-  file the tree already holds; and a path through a folder the owner has refused. A refusal names
-  the entry's id and the rule, never the path. On a drive that does not report how many names a
-  file has, the one-name check rests on the drive saying it cannot hold hard links.
+  a file that is missing, empty, over 100 MB, has a second name (a hard link) or no count of its
+  names (unless on Windows its drive says it cannot hold hard links), or is marked cloud-only by
+  its sync client (Google Drive for desktop marks none); a file the tree already holds; and a path
+  through a folder the owner has refused. A refusal names the entry's id and the rule, never the
+  path.
 - **Refused folders** are set in the configuration file beside `copy_path`, as
   `media_refused_folders`: folder names separated by `;`, matched below the base path whatever
   their case. Each entry is ONE folder name, and spaces around it are ignored. An entry that

@@ -128,6 +128,12 @@ def test_r2_the_description_fits_and_names_every_key_and_target_kind() -> None:
         assert tool in text
 
 
+def test_364_the_description_says_a_count_of_0_passes_where_the_drive_has_no_hard_links() -> None:
+    text = " ".join(mcp_server.PROPOSE_MEDIA_DESCRIPTION.split())
+    assert "a drive that cannot say" not in text
+    assert "unless on Windows its drive says it cannot hold hard links" in text
+
+
 def test_r2_the_getting_started_prompt_names_propose_media() -> None:
     assert 'propose_media takes "media"' in mcp_server.GETTING_STARTED
 
