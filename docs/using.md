@@ -530,8 +530,8 @@ copied, moved, renamed or downloaded**: the tree records where the file is.
 - **Refused folders** are set in the configuration file beside `copy_path`, as
   `media_refused_folders`: folder names separated by `;`, matched below the base path whatever
   their case. Each entry is ONE folder name: an entry holding a `\` or `/`, an entry that is `.`
-  or `..`, or a name Windows cannot hold (such as one ending in a dot) refuses every file, and the
-  refusal says so. A configuration that cannot be read refuses every file too.
+  or `..`, or a name holding a character Windows forbids in names or ending in a dot or a space
+  refuses every file, and the refusal says so. A configuration that cannot be read refuses every file too.
 - Only `http://` and `https://` count as web addresses, as in Gramps; they are refused.
 - The file is read three times: at proposal, when the dialog is built, and again by the writer just
   before writing. A file changed after it was proposed, or a base path changed, is refused with
