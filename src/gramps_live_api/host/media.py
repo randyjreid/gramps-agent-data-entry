@@ -301,16 +301,35 @@ def full_identity(base: Base, parts: Iterable[str], flavour: str) -> str:
     return base.resolved.rstrip("/") + "/" + identity(parts, flavour)
 
 
-def is_absolute(stored: str, flavour: str) -> bool:
-    """Is this stored path anchored rather than relative to the media base path?
+def is_anchored(stored: str, flavour: str) -> bool:
+    """For ``held_identity`` ONLY: is this stored path anchored to anything but the base?
 
-    Under nt: a drive letter (full or drive-relative) or a leading separator
-    (root-relative or a network path). Under posix: a leading ``/``. ⭐ The one
-    definition ``held_identity`` and the read's ``absolute`` flag share (M9 fix
-    round 1), so a posix name holding ``\\`` or ``:`` is never read as anchored.
+    Under nt: a drive letter (full OR drive-relative) or a leading separator
+    (root-relative or a network path). Under posix: a leading ``/``. A
+    drive-relative path is anchored here because its file cannot be placed
+    under the base without knowing that drive's current folder, so the
+    duplicate scan gives it no identity (unchanged from before fix round 1).
+
+    ⚠️ Not the read's rule: see ``is_rooted``.
     """
     if flavour == "nt":
         return bool(_NT_DRIVE.match(stored)) or stored[:1] in tuple(_NT_SEPARATORS)
+    return stored.startswith("/")
+
+
+def is_rooted(stored: str, flavour: str) -> bool:
+    """For the READ (``read_record``'s ``absolute`` flag): is this a full or rooted path?
+
+    Under nt: a drive letter FOLLOWED BY a separator, or a leading separator.
+    Under posix: a leading ``/``. ⭐ A drive-relative nt path (a drive letter
+    with no separator after it) is NOT rooted: Gramps' own ``isabs`` says so,
+    and the read shows it in full, as it did before fix round 1 (M9 fix round
+    2). A rooted path is shown by its file name only (OQ-11).
+    """
+    if flavour == "nt":
+        return bool(
+            len(stored) >= 3 and _NT_DRIVE.match(stored) and stored[2] in _NT_SEPARATORS
+        ) or stored[:1] in tuple(_NT_SEPARATORS)
     return stored.startswith("/")
 
 
@@ -325,12 +344,12 @@ def held_identity(stored: Any, base: Base, flavour: str) -> str | None:
     try:
         if flavour == "nt":
             split = _nt_root(stored)
-            if split is None and is_absolute(stored, flavour):
+            if split is None and is_anchored(stored, flavour):
                 return None
             if split is not None:
                 root, rest = split
                 return normcase(root, flavour) + "/" + identity(_components(rest, flavour), flavour)
-        elif is_absolute(stored, flavour):
+        elif is_anchored(stored, flavour):
             return "/" + identity(_components(stored, flavour), flavour)
         return full_identity(base, _components(stored, flavour), flavour)
     except MediaRefused:

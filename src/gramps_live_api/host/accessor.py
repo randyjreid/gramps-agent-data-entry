@@ -2731,14 +2731,16 @@ def _read_flavour() -> str:
 
 
 def _media_path_shown(obj: typing.Any) -> tuple[str, bool]:
-    """``(path as shown, absolute)``: a relative stored path in full, an anchored one
+    """``(path as shown, absolute)``: a relative stored path in full, a rooted one
     as its file name only (OQ-11), so a read never carries a full path.
 
-    ⭐ Anchored by ``media.is_absolute`` under the host's flavour (M9 fix round 1):
-    under posix a name holding ``\\`` or ``:`` is a relative name, shown in full."""
+    ⭐ Rooted by ``media.is_rooted`` under the host's flavour (M9 fix rounds 1 and
+    2): under posix a name holding ``\\`` or ``:`` is a relative name, and under
+    nt a drive-relative path (a drive letter with no separator after it) is shown
+    in full, as before fix round 1."""
     stored = str(obj.get_path() or "")
     flavour = _read_flavour()
-    if media.is_absolute(stored, flavour):
+    if media.is_rooted(stored, flavour):
         separators = r"[\\/]" if flavour == "nt" else "/"
         return re.split(separators, stored)[-1], True
     return stored, False
