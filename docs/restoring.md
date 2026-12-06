@@ -384,6 +384,17 @@ families and the people added to them.
 **Undo several `add_parent` entries last entry first**: a person added to two families holds both at
 the end of their list, and each recorded position is the one the list had at that step.
 
+### Undoing a file link by hand
+
+A proposal made with `propose_media` creates one media object per file and links it to the records
+named; nothing else in the tree is changed, and the file itself is never touched. The undo record's
+`created` lists the new media under `media`.
+
+To undo it, delete each listed media object in Gramps' **Media** view (select it, then Remove).
+Gramps' own delete takes the media object off every record that holds it first, then removes it.
+Measured on Gramps 6.0.8: the citations, events and people it was linked to come back equal on every
+field except their change time. The file stays where it was on disk.
+
 ⚠️ **An event's citations, notes and place are untouched by a delete or a removal.** The dialog said
 they stay in the tree. A removed reference's own citations and notes are inside `restore.ref`, and
 come back with it. A removed child link's own citations and notes are inside `restore.ref` the same

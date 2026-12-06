@@ -511,6 +511,39 @@ one, leave its attach out: attaching it again is refused.
   family, a child added to a family, or a family event go in a separate proposal.
 - `document_status` reports the family and the person under `edited`.
 
+### Linking a file already on this computer: `propose_media`
+
+`propose_media` takes the `propose_document` graph plus `media`, a list of files already on this
+computer, each linked to a citation and optionally to events or people. **Nothing on disk is
+copied, moved, renamed or downloaded**: the tree records where the file is.
+
+- **Set the tree's media base path first** (Gramps Preferences, "Base path for relative media
+  paths"), as a full path. With none set, or a relative one, every file is refused.
+- Each entry has `id`, `path` (relative to the base path, or a full path inside it), `sha256` (the
+  file's SHA-256), `attach_to` (local ids, at least one a citation), and optionally `description`
+  and `date`.
+- Refused: a path outside the base path or with a `..` part; a junction or symbolic link below the
+  base path; a name that is not the folder's or file's own (a short `8.3` spelling, a trailing dot);
+  a file that is missing, empty, over 100 MB, has a second name (a hard link) or is cloud-only; a
+  file the tree already holds; and a path through a folder the owner has refused. A refusal names
+  the entry's id and the rule, never the path.
+- **Refused folders** are set in the configuration file beside `copy_path`, as
+  `media_refused_folders`: folder names separated by `;`, matched below the base path whatever
+  their case. Each entry is ONE folder name, and spaces around it are ignored. An entry that
+  holds a folder separator, is `.` or `..`, or is a name the path rules refuse (such as one ending
+  in a dot, on Windows) refuses every file, and the refusal says so. A configuration that cannot
+  be read refuses every file too.
+- Only `http://` and `https://` count as web addresses, as in Gramps; they are refused.
+- The file is read three times: at proposal, when the dialog is built, and again by the writer just
+  before writing. A file changed after it was proposed, or a base path changed, is refused with
+  nothing written.
+- The dialog shows the base path, each file's full path, type, size, SHA-256 and every record it
+  is linked to. The SHA-256 is stored as a `SHA-256` attribute on the media object, and `checksum`
+  holds the MD5, the way Gramps' own editor sets it.
+- `read_record` on a citation lists its media; on a media ID it gives the path, type, date,
+  SHA-256, MD5 and the records linking it. `document_status` reports the new media under
+  `created`.
+
 ## Why `check` refuses a locked tree
 
 > ⚠️ **Why `locked` stops us, when the lock itself forbids nothing.** Gramps' lock is **advisory**: a

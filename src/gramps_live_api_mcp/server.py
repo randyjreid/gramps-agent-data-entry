@@ -67,6 +67,7 @@ TOOL_NAMES = frozenset(
         "propose_links",
         "propose_citation_edits",
         "propose_family_edits",
+        "propose_media",
         "approve_document",
         "find_people",
         "find_place",
@@ -93,7 +94,7 @@ TOOL_NAMES = frozenset(
 
 ⚠️ **It has been three, then five, then sixteen, then seventeen, then eighteen,
 then twenty, then twenty-one, then twenty-two, then twenty-three, then
-twenty-four, and it is now twenty-five**, and the
+twenty-four, then twenty-five, and it is now twenty-six**, and the
 number was never the invariant.
 What criterion 1 is actually about survives the note flow's retirement
 unchanged: the surface is asserted against what the server exposes rather than against a comment.
@@ -196,6 +197,8 @@ propose_citation_edits takes "edits" that remove a citation from a record or
 delete one, to merge a duplicate citation.
 propose_family_edits takes "edits" that add an existing person as a family's
 missing father or mother.
+propose_media takes "media", to link files already on this computer to a
+citation as Gramps media; nothing on disk is copied or moved.
 """
 
 
@@ -377,13 +380,16 @@ READ_RECORD_DESCRIPTION = (
     "carry hierarchy, its name then each enclosing place's name in order, as far "
     "as they can be shown, and enclosed_by, the Gramps ID of the place enclosing "
     "it. Both are left out when no enclosing place can be shown, so their absence "
-    "does not prove a place has no parent. Private names, "
-    "events, citations, participants, families, parents and children are left "
-    "out of these lists and not counted. Not returned: a "
+    "does not prove a place has no parent. A citation also carries media: each "
+    "file it links, with path, description and sha256. A media object: path, "
+    "mime, date, sha256, checksum_md5 and referrers, the records linking it; a "
+    "full stored path shows only its file name, with absolute true. Private names, "
+    "events, citations, participants, families, parents, children, media and "
+    "referrers are left out of these lists and not counted. Not returned: a "
     "person's own citations, notes and associations; use list_citations, "
     "list_notes and list_associations. Use it to check an ID you were given or "
     "guessed before relying on it. kind is optional; pass it (person, family, "
-    "event, place, source, citation or note) only if told the ID is held by two "
+    "event, place, source, citation, note or media) only if told the ID is held by two "
     "kinds. An ID not in the tree answers found false. A private record is "
     "refused by name. Every list is capped at 25 and says when it is. A person "
     "also carries name_details: each public name's exact given, surname and "
@@ -644,6 +650,39 @@ refuses them. A private record is refused by name; a refusal caused by a
 record you cannot see says only that.
 """
 
+PROPOSE_MEDIA_DESCRIPTION = """\
+Link files ALREADY ON THIS COMPUTER (a scan, a photo, a PDF page) to
+records as Gramps media, as ONE graph. Writes nothing; returns a proposal id
+and a preview. Then approve_document. The file is never copied, moved,
+renamed or downloaded: the tree records where it is.
+
+The graph is the propose_document graph plus "media", a list. Each entry has
+"id" (yours), "path", "sha256", "attach_to" (ids), and optionally
+"description" (default: the file name) and "date".
+
+ path: relative to the tree's media base path (Gramps Preferences, "Base
+   path for relative media paths"), or a full path inside it. REFUSED: a path
+   outside it, any ".." part, a junction or symbolic link below the base
+   path, a folder the owner has refused, and a file that is missing, empty,
+   over 100 MB, has a second name (a hard link), or is not stored on this
+   computer (cloud-only). A refusal names the entry's id, never its path.
+ sha256: the file's SHA-256, 64 hex digits. The server reads the file and
+   refuses if it differs, and reads it again before writing.
+ attach_to: local ids of nodes in this graph, at least one a citation; the
+   others may be events or people. Name an existing record by a node with its
+   "gramps_id", as for a note.
+
+One entry per file: two entries with one path or one sha256 are refused, and
+so is a file the tree already holds as media. Several files may name one
+citation; they are linked in the order given.
+
+The dialog shows each file's full path, type, size and digest, and every
+record it is linked to. read_record on the new media ID shows its path,
+digest and the records linking it. "edits" is refused here: field changes go
+through propose_edit, links through propose_links, citation merges through
+propose_citation_edits.
+"""
+
 
 def _wrong_tool(graph: Any, fields: Mapping[str, str], tool: str, other: str) -> None:
     """⛔ Refuse an edit whose field belongs to the OTHER tool, naming it (plan G4).
@@ -696,6 +735,77 @@ def _bind_removals(graph: dict[str, Any], matched: Mapping[str, str]) -> dict[st
     return bound
 
 
+MEDIA_NOT_CHECKED = "the file could not be checked"
+"""``media.NOT_CHECKED``'s text, for an answer that does not account for an entry."""
+
+
+def _media_verdicts(
+    parsed: document.Graph, rows: Any
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """``(problems, matched)`` for every media entry, from ``/resolve``'s answer (M9).
+
+    ⛔ **Every entry is accounted for or refused.** An entry the answer names no
+    verdict for -- an older host, a malformed row -- is a problem, never bound,
+    so it cannot be stored unchecked.
+    """
+    problems: list[tuple[str, str]] = []
+    matched: dict[str, str] = {}
+    answered: dict[str, dict[str, Any]] = {}
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                answered[row["id"]] = row
+    for entry in parsed.media:
+        local = str(entry.get("id"))
+        row = answered.get(local)
+        if row is not None and isinstance(row.get("problem"), str) and row["problem"]:
+            problems.append((local, row["problem"]))
+        elif row is not None and isinstance(row.get("matched"), str) and row["matched"]:
+            matched[local] = row["matched"]
+        else:
+            problems.append((local, MEDIA_NOT_CHECKED))
+    return problems, matched
+
+
+def _bind_media(graph: dict[str, Any], matched: Mapping[str, str]) -> dict[str, Any]:
+    """``graph`` with each media entry carrying the host's base-path digest (M9, Y1).
+
+    ⛔ **The server writes it, never the agent**, the ``_bind_removals`` pattern;
+    the caller then parses the result BOUND, so an entry with no digest is
+    refused rather than stored.
+    """
+    bound = dict(graph)
+    entries = []
+    for entry in graph.get(document.MEDIA) or []:
+        one = dict(entry)
+        if str(one.get("id")) in matched:
+            one[document.MATCHED] = matched[str(one.get("id"))]
+        entries.append(one)
+    bound[document.MEDIA] = entries
+    return bound
+
+
+MEDIA_BELONGS_TO_PROPOSE_MEDIA = (
+    "{tool} does not take 'media': linking files already on this computer goes "
+    "through propose_media. Nothing was stored."
+)
+"""⛔ Every other propose tool refuses ``media`` by name (plan M9), so each one's
+description stays true."""
+
+
+def _media_wrong_tool(graph: Any, tool: str) -> None:
+    """Refuse ``media`` on a tool that is not ``propose_media``, naming it. Before parsing."""
+    if isinstance(graph, dict) and document.MEDIA in graph:
+        raise ToolRefusal(MEDIA_BELONGS_TO_PROPOSE_MEDIA.format(tool=tool))
+
+
+EDITS_BELONG_ELSEWHERE_THAN_PROPOSE_MEDIA = (
+    "propose_media does not take 'edits': field changes go through propose_edit, "
+    "links through propose_links, citation merges through propose_citation_edits, "
+    "and a missing parent through propose_family_edits. Nothing was stored."
+)
+
+
 class Tools:
     """Every tool, with the session injected.
 
@@ -732,6 +842,8 @@ class Tools:
         """
         if isinstance(graph, dict) and "edits" in graph:
             raise ToolRefusal(EDITS_BELONG_TO_PROPOSE_EDIT)
+        # ⛔ M9: ``media`` is refused by name, naming ``propose_media``.
+        _media_wrong_tool(graph, "propose_document")
         return self._propose(graph)
 
     def propose_edit(self, graph: dict[str, object]) -> dict[str, object]:
@@ -749,6 +861,7 @@ class Tools:
         _wrong_tool(graph, document.LINK_FIELDS, "propose_edit", "propose_links")
         _wrong_tool(graph, document.CITATION_FIELDS, "propose_edit", "propose_citation_edits")
         _wrong_tool(graph, document.FAMILY_FIELDS, "propose_edit", "propose_family_edits")
+        _media_wrong_tool(graph, "propose_edit")
         return self._propose(graph)
 
     def propose_links(self, graph: dict[str, object]) -> dict[str, object]:
@@ -764,6 +877,7 @@ class Tools:
         _wrong_tool(graph, document.EDIT_FIELDS, "propose_links", "propose_edit")
         _wrong_tool(graph, document.CITATION_FIELDS, "propose_links", "propose_citation_edits")
         _wrong_tool(graph, document.FAMILY_FIELDS, "propose_links", "propose_family_edits")
+        _media_wrong_tool(graph, "propose_links")
         return self._propose(graph)
 
     def propose_citation_edits(self, graph: dict[str, object]) -> dict[str, object]:
@@ -779,6 +893,7 @@ class Tools:
         _wrong_tool(graph, document.EDIT_FIELDS, "propose_citation_edits", "propose_edit")
         _wrong_tool(graph, document.LINK_FIELDS, "propose_citation_edits", "propose_links")
         _wrong_tool(graph, document.FAMILY_FIELDS, "propose_citation_edits", "propose_family_edits")
+        _media_wrong_tool(graph, "propose_citation_edits")
         return self._propose(graph)
 
     def propose_family_edits(self, graph: dict[str, object]) -> dict[str, object]:
@@ -796,6 +911,23 @@ class Tools:
         _wrong_tool(
             graph, document.CITATION_FIELDS, "propose_family_edits", "propose_citation_edits"
         )
+        _media_wrong_tool(graph, "propose_family_edits")
+        return self._propose(graph)
+
+    def propose_media(self, graph: dict[str, object]) -> dict[str, object]:
+        """Validate links of files ALREADY ON DISK to records, and store them for approval.
+
+        ⭐ **The same backend as every propose tool** (plan M9): one parse, one
+        resolution, one store, then ``approve_document``. Its own tool because
+        ``propose_document``'s description had 13 characters left. The host reads
+        each file, checks every path rule and the digest, and binds each entry to
+        the tree's media base path by its digest (Y1).
+
+        ⛔ **``edits`` is refused by name**, naming the edit tools, and nothing on
+        disk is ever copied, moved, renamed or downloaded (OQ-2).
+        """
+        if isinstance(graph, dict) and "edits" in graph:
+            raise ToolRefusal(EDITS_BELONG_ELSEWHERE_THAN_PROPOSE_MEDIA)
         return self._propose(graph)
 
     def _propose(self, graph: dict[str, object]) -> dict[str, object]:
@@ -808,7 +940,7 @@ class Tools:
         # was reported missing, while /find/events answers the same empty result
         # for "no such person" and for "a person with no events", so a
         # nonexistent person passed. **A search is not an existence check.**
-        missing, already_cited, unappliable, matched, sourced = self._resolution(parsed)
+        missing, already_cited, unappliable, matched, sourced, linked = self._resolution(parsed)
         if missing:
             # ⛔ The advice comes from ``document.how_to_resolve_them()`` rather
             # than being spelled again here. Two copies of one sentence is how
@@ -833,6 +965,12 @@ class Tools:
         # of the message. The approval-side re-resolve refuses it again.
         if unappliable:
             raise ToolRefusal(document.unappliable_message(unappliable))
+        # ⛔ M9: a media entry the tree or the disk refuses is refused HERE, before
+        # anything is stored, with ``document``'s one copy of the message. The
+        # host answered with fixed rules and digests only, never a path (Y4).
+        media_problems, media_matched = linked
+        if media_problems:
+            raise ToolRefusal(document.media_message(media_problems, stored=True))
 
         stored = parsed.as_dict()
         if parsed.edits:
@@ -841,6 +979,12 @@ class Tools:
             # the agent. Then the graph about to be stored is parsed in the BOUND
             # shape, so a removal with no digest can never be stored.
             stored = _bind_removals(stored, matched)
+            parsed = document.parse(stored, bound=True)
+        if parsed.media:
+            # ⛔ M9 (Y1): each entry is bound to the base path the host resolved,
+            # by its digest, written by the server and never by the agent; then
+            # parsed BOUND, so an entry with no binding can never be stored.
+            stored = _bind_media(stored, media_matched)
             parsed = document.parse(stored, bound=True)
 
         settings = config.load(self._environ)
@@ -1259,12 +1403,17 @@ class Tools:
         list[tuple[str, str]],
         dict[str, str],
         list[document.SourceAlreadyCited],
+        tuple[list[tuple[str, str]], dict[str, str]],
     ]:
         """Missing ids, already-cited pairs, unappliable edits, each removal's
-        digest, and the #328 already-sourced entries.
+        digest, the #328 already-sourced entries, and (M9) each media entry's
+        problem or base-path digest.
 
-        ⭐ All five come from one ``/resolve`` answer, computed by ``resolve_nodes``
+        ⭐ All six come from one ``/resolve`` answer, computed by ``resolve_nodes``
         -- the function approval uses -- so proposal and approval decide alike.
+
+        ⛔ M9: a graph with media always asks, and an answer that does not
+        account for every entry refuses it (``NOT_CHECKED``), never stores it.
 
         ⛔ **It runs whenever the graph names a record OR carries an edit** (plan
         C2, review r4 finding 1). An edit-only graph requests no node, and
@@ -1272,9 +1421,10 @@ class Tools:
         Gramps closed ``/resolve`` fails and the proposal is refused, as for an
         attach id.
         """
-        if not document.requested(parsed) and not parsed.edits:
-            return [], [], [], {}, []
+        if not document.requested(parsed) and not parsed.edits and not parsed.media:
+            return [], [], [], {}, [], ([], {})
         answer = self._post("/resolve", parsed.as_dict())
+        linked = _media_verdicts(parsed, answer.get("media"))
         rows = answer.get("missing")
         missing = [str(x) for x in rows] if isinstance(rows, list) else []
         pairs: list[tuple[str, str]] = []
@@ -1322,7 +1472,7 @@ class Tools:
                         through=tuple(str(x) for x in through),
                     )
                 )
-        return missing, pairs, unappliable, matched, sourced
+        return missing, pairs, unappliable, matched, sourced, linked
 
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:
         """A POST to the host, answered as JSON."""
@@ -1510,6 +1660,10 @@ def build_server(tools: Tools) -> MCPServer:
     @server.tool(name="propose_family_edits", description=PROPOSE_FAMILY_EDITS_DESCRIPTION)
     def propose_family_edits(graph: dict[str, object]) -> dict[str, object]:
         return tools.propose_family_edits(graph)
+
+    @server.tool(name="propose_media", description=PROPOSE_MEDIA_DESCRIPTION)
+    def propose_media(graph: dict[str, object]) -> dict[str, object]:
+        return tools.propose_media(graph)
 
     @server.tool(name="approve_document", description=APPROVE_DOCUMENT_DESCRIPTION)
     def approve_document(proposal_id: str) -> dict[str, object]:

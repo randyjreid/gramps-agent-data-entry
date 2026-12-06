@@ -266,6 +266,10 @@ class FakeCitation(FakeRecord):
     def get_date_object(self) -> FakeDate:
         return FakeDate("")
 
+    def get_media_list(self) -> list[Any]:
+        """M9: a Gramps ``Citation`` always has a media list; this one is empty."""
+        return []
+
 
 @dataclass
 class FakeNote(FakeRecord):
@@ -331,6 +335,10 @@ class FakeTree:
 
     def get_note_from_gramps_id(self, gramps_id: str) -> Any:
         return self._by_id("note", gramps_id)
+
+    def get_media_from_gramps_id(self, gramps_id: str) -> Any:
+        """M9: a keyed lookup, as in Gramps. This tree holds no media."""
+        return None
 
     def get_person_from_handle(self, handle: str) -> Any:
         return self._by_handle("person", handle)

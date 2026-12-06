@@ -26,6 +26,10 @@ import traceback
 SENTINEL = ".gramps-live-api-copy"
 NAME_FILE = "name.txt"
 
+REFUSED_NOT_GIVEN = object()
+"""M9: ``write``'s default for ``media_refused``. A caller that passes no list of
+refused folders gets every media entry refused (OQ-6: fail closed)."""
+
 
 def blessing(tree_dir):
     """(blessed, message) for a tree directory. The message names the tree.
@@ -2180,13 +2184,18 @@ def _unique(handles):
     return out
 
 
-def write(dbstate, graph):
+def write(dbstate, graph, media_refused=REFUSED_NOT_GIVEN):
     """Write the whole graph in ONE transaction. Returns a one-line summary.
 
     Order is forced by the references: everything that can be pointed AT is
     created first, then the pointers are attached. A citation cannot be put on a
     person who does not exist yet, and a family cannot hold a handle that has not
     been minted.
+
+    ⭐ ``media_refused`` is the owner's ``media_refused_folders`` setting (M9,
+    OQ-6), passed by the host, ``None`` for none. Left out, every media entry is
+    refused: a caller that did not read the setting cannot vouch for it. A graph
+    with no ``media`` never reads it.
     """
     from gramps.gen.db import DbTxn
     from gramps.gen.lib import (
@@ -2213,6 +2222,10 @@ def write(dbstate, graph):
     created = {
         k: [] for k in ("people", "events", "places", "families", "citations", "notes", "sources")
     }
+    # ⭐ M9: ``media`` only for a graph that links files, so every other result
+    # is exactly what it was.
+    if graph.get("media"):
+        created["media"] = []
     attached = {k: [] for k in ("people", "places", "sources", "families", "events", "citations")}
     # ⛔ Family event attachments are DEFERRED. The events loop runs before
     # families exist, so the handle to attach to is not minted yet -- the same
@@ -2271,6 +2284,27 @@ def write(dbstate, graph):
             from gramps.gen.lib import ChildRefType
 
             _child_ref_types_or_refuse(graph, ChildRefType)
+    # ⛔ **M9: every media entry re-checked BEFORE the transaction opens** (plan
+    # Q1, point 3): the base path's digest, every path and file rule, the
+    # SHA-256, and the duplicate scan. A refusal creates nothing. Imported only
+    # for a graph with media, so every other graph is written by exactly the
+    # calls it always was.
+    media_entries = _media_of(graph)
+    media_checked = []
+    if media_entries:
+        from gramps.gen.lib import Attribute, AttributeType, Media
+
+        media_checked = media_befores(dbstate, graph, media_refused)
+        _media_stored_as_shown(Media, media_checked, _media_flavour())
+        media_dates = {}
+        for entry in media_entries:
+            if entry.get("date"):
+                stored_date = edit_date(entry.get("date"))
+                if stored_date is None:
+                    raise StaleMedia(
+                        media_problem(entry.get("id"), "Gramps cannot read the date as a date")
+                    )
+                media_dates[entry.get("id")] = stored_date
     applied = []
     pending_names = []
     edited_people = []
@@ -2656,6 +2690,43 @@ def write(dbstate, graph):
             for target, kind in _attachment_targets(handles, kinds, spec.get("attach_to")):
                 _attach(database, trans, target, kind, "note", note_handle)
 
+        # --- M9: media, linked in place (nothing on disk is touched) ----------
+        #
+        # ⭐ After citations and notes, so a citation created in this graph has a
+        # handle. Each Media is created in graph order; then each TARGET gets its
+        # ``MediaRef``s in graph order and ONE commit, through a helper that
+        # raises rather than ``_attach``, which swallows (plan M6).
+        if media_entries:
+            media_handles = {}
+            for entry, checked in zip(media_entries, media_checked, strict=True):
+                media = Media()
+                media.set_path(checked["stored"])
+                media.set_mime_type(media_mime(checked["stored"]))
+                media.set_description(
+                    str(entry.get("description") or checked["stored"].split("/")[-1])
+                )
+                # ⭐ OQ-3: ``checksum`` is the MD5, the way Gramps' editor sets it;
+                # the SHA-256 lives in a custom attribute Check & Repair leaves.
+                media.set_checksum(checked["md5"])
+                attribute = Attribute()
+                attribute.set_type(AttributeType(SHA256_ATTRIBUTE))
+                attribute.set_value(checked["sha256"])
+                media.add_attribute(attribute)
+                if entry.get("id") in media_dates:
+                    media.set_date_object(media_dates[entry.get("id")])
+                media_handle = database.add_media(media, trans)
+                note_created("media", media_handle, "get_media_from_handle")
+                media_handles[entry.get("id")] = media_handle
+            linked = {}
+            for entry in media_entries:
+                for target, kind in _attachment_targets(handles, kinds, entry.get("attach_to")):
+                    if kind not in MEDIA_TARGET_KINDS:
+                        raise ValueError("a media entry links to a record that cannot hold one")
+                    held = linked.setdefault(target, (kind, []))
+                    held[1].append(media_handles[entry.get("id")])
+            for target, (kind, held) in linked.items():
+                _add_media_references(database, trans, target, kind, held)
+
         # ⭐ An added name's restore payload is read LAST, so a citation attached
         # to it in this same write is part of the recorded name and undo's
         # "is this still the name that was added?" check holds (plan C2, E5).
@@ -2818,3 +2889,494 @@ def _attach(database, trans, target, kind, what, handle):
         # One unattachable reference must not cost the whole document. The
         # objects are already written; what is lost is one edge.
         traceback.print_exc()
+
+
+# ---------------------------------------------------------------------------
+# M9: link a file already on disk (plan M9). ⛔ A TWIN of the package's
+# ``host/media`` rules, because this file may not import the package;
+# ``tests/unit/test_media_paths.py`` runs both copies over one generated table
+# and asserts they agree. Nothing here copies, moves, renames or downloads a file.
+# ---------------------------------------------------------------------------
+
+MEDIA_MAX_BYTES = 100 * 1024 * 1024
+SHA256_ATTRIBUTE = "SHA-256"
+NAME_SURROGATE = 0x20000000
+CLOUD_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
+MEDIA_CHUNK = 1024 * 1024
+MEDIA_TARGET_KINDS = ("citation", "event", "person")
+
+BASE_UNSET = (
+    "the tree has no media base path set (Gramps Preferences, 'Base path for relative media paths')"
+)
+BASE_NOT_FULL = "the tree's media base path is not a plain full path"
+BASE_CHANGED = "the tree's media base path changed after this was proposed"
+PATH_EMPTY = "the path is empty"
+PATH_URL = "the path is a web address, not a file on this computer"
+PATH_DRIVE_RELATIVE = "the path is relative to a drive rather than to the media base path"
+PATH_UNC = "the path is a network path"
+PATH_DOTDOT = "the path has a '..' part"
+PATH_BAD_NAME = "the path has a part that is not a plain file or folder name"
+PATH_OUTSIDE = "the path is outside the tree's media base path"
+PATH_IS_BASE = "the path names the media base folder itself, not a file"
+REFUSED_FOLDER = "the path goes through a folder the owner has refused"
+REFUSED_UNREADABLE = "the owner's list of refused folders could not be read"
+REFUSED_NOT_A_NAME = (
+    "the owner's list of refused folders holds an entry that is not one folder name"
+)
+REDIRECTED = "a folder or the file below the media base path is a junction or symbolic link"
+NOT_OWN_NAME = "a part of the path is not that folder's or file's own name"
+MISSING = "the file cannot be found or read"
+NOT_A_FILE = "the path is a folder, not a file"
+SECOND_NAME = "the file has a second name (a hard link)"
+CLOUD_ONLY = "the file is not stored on this computer (cloud-only)"
+EMPTY = "the file is empty"
+TOO_BIG = "the file is over 100 MB"
+UNSTABLE = "the file changed while it was being read"
+NOT_CHECKED = "the file could not be checked"
+ALREADY_HELD = "the file is already in the tree"
+SAME_FILE = "two entries name one file"
+NOT_STORED_AS_SHOWN = "Gramps would store the path differently from how it is shown"
+
+_NT_SEPARATORS = "\\/"
+_NT_FORBIDDEN = frozenset('<>:"|?*')
+
+
+class MediaRefused(Exception):
+    """One media rule is broken. ``rule`` is a fixed text naming no path."""
+
+    def __init__(self, rule):
+        super().__init__(rule)
+        self.rule = rule
+
+
+class StaleMedia(ValueError):
+    """A media entry cannot be written to the tree and disk as they are now.
+
+    ⛔ **The message names the entry's local id and the rule, never a path**
+    (plan Y4): it reaches the ended record and ``host.log``."""
+
+
+def _media_normcase(text, flavour):
+    return text.lower() if flavour == "nt" else text
+
+
+def _media_split(text, flavour):
+    parts = [text]
+    for separator in _NT_SEPARATORS if flavour == "nt" else "/":
+        parts = [piece for part in parts for piece in part.split(separator)]
+    return parts
+
+
+def _media_plain_name(name, flavour):
+    if any(ord(character) < 32 or ord(character) == 127 for character in name):
+        return False
+    if flavour == "nt":
+        if any(character in _NT_FORBIDDEN for character in name):
+            return False
+        if name.endswith((".", " ")):
+            return False
+    return True
+
+
+def _media_components(text, flavour):
+    names = [part for part in _media_split(text, flavour) if part not in ("", ".")]
+    if ".." in names:
+        raise MediaRefused(PATH_DOTDOT)
+    for name in names:
+        if not _media_plain_name(name, flavour):
+            raise MediaRefused(PATH_BAD_NAME)
+    return names
+
+
+def _media_is_drive(text):
+    return len(text) >= 2 and text[0].isascii() and text[0].isalpha() and text[1] == ":"
+
+
+def _media_is_url(text):
+    """The twin of ``media.is_web_address``: Gramps 6.0.8's own rule, ``http://``
+    or ``https://`` at the start, case-sensitive (M9 fix round 3)."""
+    return text.startswith(("http://", "https://"))
+
+
+def _media_nt_root(text):
+    if len(text) >= 3 and _media_is_drive(text) and text[2] in _NT_SEPARATORS:
+        return text[:2], text[3:]
+    if len(text) >= 2 and text[0] in _NT_SEPARATORS and text[1] in _NT_SEPARATORS:
+        pieces = _media_split(text[2:], "nt")
+        if len(pieces) >= 2 and pieces[0] and pieces[1]:
+            return "//" + pieces[0] + "/" + pieces[1], "/".join(pieces[2:])
+    return None
+
+
+def media_base(raw, flavour):
+    """``(root, parts, resolved, digest)`` for the tree's base path. The twin of
+    ``media.resolve_base``; raises ``MediaRefused``."""
+    import hashlib
+
+    if raw is None or not isinstance(raw, str) or not raw.strip():
+        raise MediaRefused(BASE_UNSET)
+    if "{" in raw or "}" in raw:
+        raise MediaRefused(BASE_NOT_FULL)
+    if flavour == "nt":
+        split = _media_nt_root(raw)
+        if split is None:
+            raise MediaRefused(BASE_NOT_FULL)
+        root, rest = split
+    else:
+        if not raw.startswith("/"):
+            raise MediaRefused(BASE_NOT_FULL)
+        root, rest = "", raw
+    try:
+        parts = tuple(_media_components(rest, flavour))
+    except MediaRefused:
+        raise MediaRefused(BASE_NOT_FULL) from None
+    resolved = _media_normcase(root + "/" + "/".join(parts), flavour)
+    if flavour == "nt" and not parts:
+        resolved = _media_normcase(root + "/", flavour)
+    return root, parts, resolved, hashlib.sha256(resolved.encode("utf-8")).hexdigest()
+
+
+def media_relative_parts(path, base, flavour):
+    """The twin of ``media.relative_parts``; ``base`` is ``media_base``'s tuple."""
+    root_of_base, base_parts = base[0], base[1]
+    if not isinstance(path, str) or not path.strip():
+        raise MediaRefused(PATH_EMPTY)
+    if _media_is_url(path):
+        raise MediaRefused(PATH_URL)
+    if flavour == "nt":
+        if len(path) >= 2 and path[0] in _NT_SEPARATORS and path[1] in _NT_SEPARATORS:
+            raise MediaRefused(PATH_UNC)
+        split = _media_nt_root(path)
+        if split is None and (_media_is_drive(path) or path[0] in _NT_SEPARATORS):
+            raise MediaRefused(PATH_DRIVE_RELATIVE)
+        if split is None:
+            return _media_below(_media_components(path, flavour))
+        root, rest = split
+    else:
+        if not path.startswith("/"):
+            return _media_below(_media_components(path, flavour))
+        root, rest = "", path
+    names = _media_components(rest, flavour)
+    if _media_normcase(root, flavour) != _media_normcase(root_of_base, flavour):
+        raise MediaRefused(PATH_OUTSIDE)
+    head = names[: len(base_parts)]
+    if len(head) < len(base_parts) or [_media_normcase(n, flavour) for n in head] != [
+        _media_normcase(n, flavour) for n in base_parts
+    ]:
+        raise MediaRefused(PATH_OUTSIDE)
+    return _media_below(names[len(base_parts) :])
+
+
+def _media_below(names):
+    if not names:
+        raise MediaRefused(PATH_IS_BASE)
+    return tuple(names)
+
+
+def media_stored_path(parts):
+    return "/".join(parts)
+
+
+def media_identity(parts, flavour):
+    return "/".join(_media_normcase(name, flavour) for name in parts)
+
+
+def media_refused_names(raw, flavour):
+    if raw is None:
+        return frozenset()
+    if raw is REFUSED_NOT_GIVEN or not isinstance(raw, str):
+        raise MediaRefused(REFUSED_UNREADABLE)
+    names = [name.strip() for name in raw.split(";") if name.strip()]
+    separators = _NT_SEPARATORS if flavour == "nt" else "/"
+    for name in names:
+        # ⛔ The twin of ``media.refused_names`` (M9 fix round 3): one plain
+        # folder name per entry, or every media entry is refused.
+        if (
+            any(separator in name for separator in separators)
+            or name in (".", "..")
+            or not _media_plain_name(name, flavour)
+        ):
+            raise MediaRefused(REFUSED_NOT_A_NAME)
+    return frozenset(_media_normcase(name, flavour) for name in names)
+
+
+def media_check_refused(parts, refused, flavour):
+    for name in parts:
+        if _media_normcase(name, flavour) in refused:
+            raise MediaRefused(REFUSED_FOLDER)
+
+
+def _media_os_path(base, parts, flavour):
+    root, base_parts = base[0], base[1]
+    if flavour == "nt":
+        names = [*base_parts, *parts]
+        # ⛔ The twin of ``media._os_path`` (M9 fix round 4): a drive letter and
+        # colon alone is that drive's current folder, so a root with no names
+        # keeps its separator.
+        if not names:
+            return root.replace("/", "\\") + "\\"
+        return "\\".join([root.replace("/", "\\"), *names])
+    return "/" + "/".join([*base_parts, *parts])
+
+
+def _media_redirected(status, flavour):
+    import stat
+
+    if flavour == "nt":
+        return bool(int(getattr(status, "st_reparse_tag", 0) or 0) & NAME_SURROGATE)
+    return stat.S_ISLNK(status.st_mode)
+
+
+def media_check_file(base, parts, flavour, files, refused, max_bytes=MEDIA_MAX_BYTES):
+    """The twin of ``media.check_file``: ``(size, sha256, md5)`` or ``MediaRefused``.
+
+    ``files`` is ``(lstat, listdir, open)``.
+    """
+    import hashlib
+    import stat
+
+    lstat, listdir, opener = files
+    media_check_refused(parts, refused, flavour)
+    try:
+        folder = _media_os_path(base, (), flavour)
+        status = None
+        for depth, name in enumerate(parts):
+            here = _media_os_path(base, parts[: depth + 1], flavour)
+            status = lstat(here)
+            if _media_redirected(status, flavour):
+                raise MediaRefused(REDIRECTED)
+            listed = {_media_normcase(entry, flavour) for entry in listdir(folder)}
+            if _media_normcase(name, flavour) not in listed:
+                raise MediaRefused(NOT_OWN_NAME)
+            if depth < len(parts) - 1 and not stat.S_ISDIR(status.st_mode):
+                raise MediaRefused(MISSING)
+            folder = here
+        if stat.S_ISDIR(status.st_mode):
+            raise MediaRefused(NOT_A_FILE)
+        if not stat.S_ISREG(status.st_mode):
+            raise MediaRefused(MISSING)
+        if int(status.st_nlink) != 1:
+            raise MediaRefused(SECOND_NAME)
+        if flavour == "nt" and int(getattr(status, "st_file_attributes", 0) or 0) & (
+            CLOUD_ATTRIBUTES
+        ):
+            raise MediaRefused(CLOUD_ONLY)
+        size = int(status.st_size)
+        if size == 0:
+            raise MediaRefused(EMPTY)
+        if size > max_bytes:
+            raise MediaRefused(TOO_BIG)
+        sha256 = hashlib.sha256()
+        md5 = hashlib.md5()
+        total = 0
+        handle = opener(folder)
+        try:
+            while total <= max_bytes:
+                chunk = handle.read(MEDIA_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                sha256.update(chunk)
+                md5.update(chunk)
+        finally:
+            handle.close()
+        if total > max_bytes:
+            raise MediaRefused(TOO_BIG)
+        if total != size:
+            raise MediaRefused(UNSTABLE)
+        return size, sha256.hexdigest(), md5.hexdigest()
+    except MediaRefused:
+        raise
+    except Exception:
+        # ⛔ Y4: an OS error's text carries the full path; it is never read.
+        raise MediaRefused(MISSING) from None
+
+
+def _media_flavour():
+    return "nt" if os.name == "nt" else "posix"
+
+
+def _media_files():
+    return (os.lstat, os.listdir, lambda path: open(path, "rb"))
+
+
+def _media_of(graph):
+    return [entry for entry in (graph.get("media") or []) if isinstance(entry, dict)]
+
+
+def media_problem(local, rule):
+    """``media <id>: <rule>. Nothing was written.`` ⛔ The id and a fixed rule only."""
+    return f"media {local!r}: {rule}. Nothing was written."
+
+
+def media_changed(local, now, proposed):
+    """The digest-mismatch refusal at the re-resolve and the writer (plan Q1)."""
+    return (
+        f"media {local!r}: the file changed after it was proposed (SHA-256 now {now}, "
+        f"proposed {proposed}). Nothing was written."
+    )
+
+
+def media_held_identity(stored, base, flavour):
+    """The full identity of a path Gramps already holds, or ``None`` when it has none.
+
+    A relative stored path resolves against the CURRENT base, as Gramps'
+    ``media_path_full`` does. The twin of ``media.held_identity``.
+    """
+    if not isinstance(stored, str) or not stored or _media_is_url(stored):
+        return None
+    try:
+        if flavour == "nt":
+            split = _media_nt_root(stored)
+            if split is None and (_media_is_drive(stored) or stored[0] in _NT_SEPARATORS):
+                return None
+            if split is not None:
+                root, rest = split
+                return (
+                    _media_normcase(root, flavour)
+                    + "/"
+                    + media_identity(_media_components(rest, flavour), flavour)
+                )
+        elif stored.startswith("/"):
+            return "/" + media_identity(_media_components(stored, flavour), flavour)
+        return (
+            base[2].rstrip("/") + "/" + media_identity(_media_components(stored, flavour), flavour)
+        )
+    except MediaRefused:
+        return None
+
+
+def _media_duplicate(database, base, flavour, identity, sha256, md5):
+    """``(found, public Gramps ID or "")`` for media the tree already holds of this file.
+
+    ⛔ **One pass over the media table** (OQ-4): there is no index by path or
+    checksum. A public duplicate is named; a private one is not, and not counted.
+    """
+    public = ""
+    found = False
+    # ⛔ No per-record ``except`` (M9 fix round 3): a media object that cannot be
+    # read raises to ``media_befores``, which refuses as "could not be checked",
+    # failing closed as the package's ``_media_held`` does.
+    for media in database.iter_media():
+        by_record = media_held_identity(media.get_path(), base, flavour) == identity or (
+            bool(md5) and str(media.get_checksum() or "").lower() == md5
+        )
+        by_attribute = [
+            _media_visible(attribute)
+            for attribute in media.get_attribute_list() or []
+            if str(attribute.get_type()) == SHA256_ATTRIBUTE
+            and str(attribute.get_value() or "").lower() == sha256
+        ]
+        if not (by_record or by_attribute):
+            continue
+        found = True
+        # ⛔ The package's privacy rule: a public object is named for a match by
+        # path or MD5; for a match through the SHA-256 attribute only when that
+        # attribute is public too. A private one is never named, nor counted.
+        nameable = _media_visible(media) and (by_record or any(by_attribute))
+        if not public and nameable:
+            public = str(media.get_gramps_id())
+    return found, public
+
+
+def _media_visible(obj):
+    """The package's ``_public`` test: not marked private (no flag means public)."""
+    try:
+        return not obj.get_privacy()
+    except AttributeError:
+        return True
+
+
+def media_befores(dbstate, graph, refused_raw, files=None, flavour=None):
+    """Every media entry re-checked against the tree and the disk. ⛔ Raises ``StaleMedia``.
+
+    ⭐ The writer's own last read (plan Q1, point 3): called by the host after
+    the dialog, before the intent record, and again by ``write`` before the
+    transaction opens. Returns one ``{"id", "stored", "sha256", "md5"}`` per
+    entry, in graph order.
+    """
+    entries = _media_of(graph)
+    if not entries:
+        return []
+    flavour = flavour or _media_flavour()
+    files = files or _media_files()
+    database = dbstate.db
+    first = entries[0].get("id")
+    try:
+        refused = media_refused_names(refused_raw, flavour)
+        base = media_base(database.get_mediapath(), flavour)
+    except MediaRefused as refusal:
+        raise StaleMedia(media_problem(first, refusal.rule)) from None
+    except Exception:
+        raise StaleMedia(media_problem(first, NOT_CHECKED)) from None
+    out = []
+    seen = {}
+    for entry in entries:
+        local = entry.get("id")
+        wanted = str(entry.get("sha256") or "").lower()
+        try:
+            if entry.get("matched") != base[3]:
+                raise MediaRefused(BASE_CHANGED)
+            parts = media_relative_parts(entry.get("path"), base, flavour)
+            _size, sha256, md5 = media_check_file(base, parts, flavour, files, refused)
+        except MediaRefused as refusal:
+            raise StaleMedia(media_problem(local, refusal.rule)) from None
+        except Exception:
+            raise StaleMedia(media_problem(local, NOT_CHECKED)) from None
+        if sha256 != wanted:
+            raise StaleMedia(media_changed(local, sha256, wanted))
+        identity = base[2].rstrip("/") + "/" + media_identity(parts, flavour)
+        if identity in seen or sha256 in seen.values():
+            raise StaleMedia(media_problem(local, SAME_FILE))
+        seen[identity] = sha256
+        try:
+            found, public = _media_duplicate(database, base, flavour, identity, sha256, md5)
+        except Exception:
+            raise StaleMedia(media_problem(local, NOT_CHECKED)) from None
+        if found:
+            raise StaleMedia(
+                media_problem(local, f"{ALREADY_HELD} as {public}" if public else ALREADY_HELD)
+            )
+        out.append({"id": local, "stored": media_stored_path(parts), "sha256": sha256, "md5": md5})
+    return out
+
+
+def media_mime(stored):
+    """The MIME type Gramps gives this path (by extension), ``unknown`` for none.
+
+    ⭐ **The writer's verdict, asked for by the host** for the dialog, so what the
+    owner reads is what is stored (the ``edit_date`` precedent)."""
+    from gramps.gen.mime import get_type
+
+    return str(get_type(stored))
+
+
+def _media_stored_as_shown(media_class, checked, flavour):
+    """⛔ Gramps' ``set_path`` normalises; refuse if it would store another path."""
+    for entry in checked:
+        probe = media_class()
+        probe.set_path(entry["stored"])
+        if media_identity(_media_split(str(probe.get_path()), flavour), flavour) != (
+            media_identity(_media_split(entry["stored"], flavour), flavour)
+        ):
+            raise StaleMedia(media_problem(entry["id"], NOT_STORED_AS_SHOWN))
+
+
+def _add_media_references(database, trans, target, kind, media_handles):
+    """One ``MediaRef`` per handle on ONE record, in order, then ONE commit.
+
+    ⛔ **Raises on failure** -- unlike ``_attach``, which swallows: a link the
+    dialog showed and the write dropped would be the preview/writer class. A raise
+    here is inside the transaction, so nothing is written.
+    """
+    from gramps.gen.lib import MediaRef
+
+    getter, committer = _COMMIT[kind]
+    obj = getattr(database, getter)(target)
+    if obj is None:
+        raise ValueError(f"a {kind} a media entry links to is not in this tree")
+    for media_handle in media_handles:
+        ref = MediaRef()
+        ref.set_reference_handle(media_handle)
+        obj.add_media_reference(ref)
+    getattr(database, committer)(obj, trans)
