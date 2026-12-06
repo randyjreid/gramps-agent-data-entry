@@ -2149,11 +2149,17 @@ def parse(body: Any, *, writes: bool = True, bound: bool = False) -> Graph:
 
 
 def media_lexical_key(path: str) -> str:
-    """One path's spelling for the in-graph duplicate check: both separators, no
-    case, no ``.`` parts. ⚠️ Lexical only; ``resolve_nodes`` also compares the
-    resolved files, which catches a relative and a full spelling of one file."""
-    parts = [part for part in re.split(r"[\\/]", path) if part not in ("", ".")]
-    return "/".join(part.casefold() for part in parts)
+    """One path's key for the in-graph duplicate check: the text EXACTLY as given.
+
+    ⛔ **No case-folding and no splitting on either separator** (M9 fix round 1):
+    ``parse`` does not know the host's path flavour, and under posix ``A.jpg`` and
+    ``a.jpg`` are two files and a backslash is part of a name. So the refusal
+    "name one path" is made only when it is literally true. Two spellings of ONE
+    file are still refused: here by the one-``sha256`` check (one file has one
+    digest), and at ``/resolve``, the re-resolve and the writer by the resolved,
+    flavoured identity (``media.full_identity``, the writer's ``media_identity``).
+    """
+    return path
 
 
 def _check_media(media: Sequence[dict[str, Any]], kind_of: dict[str, str], *, bound: bool) -> None:
@@ -3544,7 +3550,9 @@ def _media_lines(
                 facts.append(f'date "{entry.get("date")}" (not yet read by Gramps)')
         if facts:
             out.extend(_wrap("; ".join(facts), "        "))
-        title = str(entry.get("description") or stored.replace("\\", "/").split("/")[-1])
+        # ⛔ Split on "/" only, as the writer's default description does: a stored
+        # path joins its names with "/", and under posix a backslash is part of a name.
+        title = str(entry.get("description") or stored.split("/")[-1])
         out.extend(_wrap("title: " + title, "        "))
         if state is not None and state.sha256 and not state.problem:
             # ⭐ The digest on a line of its own, never wrapped: 64 hex digits

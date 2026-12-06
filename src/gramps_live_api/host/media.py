@@ -301,6 +301,19 @@ def full_identity(base: Base, parts: Iterable[str], flavour: str) -> str:
     return base.resolved.rstrip("/") + "/" + identity(parts, flavour)
 
 
+def is_absolute(stored: str, flavour: str) -> bool:
+    """Is this stored path anchored rather than relative to the media base path?
+
+    Under nt: a drive letter (full or drive-relative) or a leading separator
+    (root-relative or a network path). Under posix: a leading ``/``. ⭐ The one
+    definition ``held_identity`` and the read's ``absolute`` flag share (M9 fix
+    round 1), so a posix name holding ``\\`` or ``:`` is never read as anchored.
+    """
+    if flavour == "nt":
+        return bool(_NT_DRIVE.match(stored)) or stored[:1] in tuple(_NT_SEPARATORS)
+    return stored.startswith("/")
+
+
 def held_identity(stored: Any, base: Base, flavour: str) -> str | None:
     """The full identity of a path Gramps already holds, or ``None`` if it has none.
 
@@ -312,12 +325,12 @@ def held_identity(stored: Any, base: Base, flavour: str) -> str | None:
     try:
         if flavour == "nt":
             split = _nt_root(stored)
-            if split is None and (_NT_DRIVE.match(stored) or stored[0] in _NT_SEPARATORS):
+            if split is None and is_absolute(stored, flavour):
                 return None
             if split is not None:
                 root, rest = split
                 return normcase(root, flavour) + "/" + identity(_components(rest, flavour), flavour)
-        elif stored.startswith("/"):
+        elif is_absolute(stored, flavour):
             return "/" + identity(_components(stored, flavour), flavour)
         return full_identity(base, _components(stored, flavour), flavour)
     except MediaRefused:

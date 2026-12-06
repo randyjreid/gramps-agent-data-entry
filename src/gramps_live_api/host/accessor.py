@@ -2723,13 +2723,24 @@ def _media_environment() -> tuple[media.FileSystem, str, typing.Any]:
     return media.real_file_system(), ("nt" if os.name == "nt" else "posix"), refused
 
 
+def _read_flavour() -> str:
+    """The host's path flavour for a READ: ``os.name``'s, the rule
+    ``_media_environment`` uses. ⛔ Never through ``_media_environment``, so no read
+    touches the configuration or the disk (M9 fix round 1)."""
+    return "nt" if os.name == "nt" else "posix"
+
+
 def _media_path_shown(obj: typing.Any) -> tuple[str, bool]:
-    """``(path as shown, absolute)``: a relative stored path in full, an absolute one
-    as its file name only (OQ-11), so a read never carries a full path."""
+    """``(path as shown, absolute)``: a relative stored path in full, an anchored one
+    as its file name only (OQ-11), so a read never carries a full path.
+
+    ⭐ Anchored by ``media.is_absolute`` under the host's flavour (M9 fix round 1):
+    under posix a name holding ``\\`` or ``:`` is a relative name, shown in full."""
     stored = str(obj.get_path() or "")
-    absolute = bool(re.match(r"[A-Za-z]:[\\/]", stored) or stored.startswith(("/", "\\")))
-    if absolute:
-        return re.split(r"[\\/]", stored)[-1], True
+    flavour = _read_flavour()
+    if media.is_absolute(stored, flavour):
+        separators = r"[\\/]" if flavour == "nt" else "/"
+        return re.split(separators, stored)[-1], True
     return stored, False
 
 
