@@ -446,3 +446,47 @@ def test_m10_a_mediapath_read_that_raises_is_a_fixed_rule(monkeypatch: pytest.Mo
     monkeypatch.setattr(tree, "get_mediapath", broken)
     message = stale(monkeypatch, log, tree, disk, graph())
     assert message == f"media 'm1': {media.NOT_CHECKED}. Nothing was written."
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 3
+# ---------------------------------------------------------------------------
+
+
+def test_m5_a_public_media_matched_only_by_a_private_attribute_is_generic_at_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Y1: the package's rule. A match through a PRIVATE SHA-256 attribute names
+    nothing, even on a public media object."""
+    log = Log()
+    held = FakeMedia("H_O1", "O9007", path="x", sha256=sha256_of(JPEG), sha256_private=True)
+    tree, disk = world(log, held=(held,))
+    message = stale(monkeypatch, log, tree, disk, graph())
+    assert message == f"media 'm1': {media.ALREADY_HELD}. Nothing was written."
+    assert "O9007" not in message
+
+
+def test_m5_an_unreadable_media_record_refuses_at_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Y1: fails closed. A record whose attributes cannot be read refuses the
+    write as could not be checked, rather than being skipped."""
+
+    class Unreadable(FakeMedia):
+        def get_attribute_list(self) -> list[Any]:
+            raise RuntimeError("this media object cannot be read")
+
+    log = Log()
+    tree, disk = world(log, held=(Unreadable("H_O1", "O9007", path="x"),))
+    message = stale(monkeypatch, log, tree, disk, graph())
+    assert message == f"media 'm1': {media.NOT_CHECKED}. Nothing was written."
+
+
+@pytest.mark.parametrize("refused", ["Living" + chr(92), "Private/Living", ".."])
+def test_y3_a_bad_refused_entry_refuses_at_the_writer(
+    monkeypatch: pytest.MonkeyPatch, refused: str
+) -> None:
+    log = Log()
+    tree, disk = world(log)
+    message = stale(monkeypatch, log, tree, disk, graph(), refused=refused)
+    assert message == f"media 'm1': {media.REFUSED_NOT_A_NAME}. Nothing was written."

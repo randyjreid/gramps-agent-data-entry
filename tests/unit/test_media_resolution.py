@@ -507,3 +507,31 @@ def test_posix_names_differing_in_case_each_resolve_to_their_own_file(
     finally:
         accessor.forget()
     assert [(s.problem, s.stored) for s in found] == [(None, "A.jpg"), (None, "a.jpg")]
+
+
+def test_posix_scan_colon_name_resolves_to_its_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M9 fix round 3, Y2: under posix ``scan:01.jpg`` is a file name, not a web
+    address (Gramps 6.0.8 treats only http:// and https:// as addresses)."""
+    disk = FakeDisk("posix")
+    disk.file("scan:01.jpg", data=b"invented scan")
+    tree = MediaTree(Holder("H_C1", "C9001", "citation"), mediapath=disk.root)
+    accessor.bind(FakeDbState(db=tree))
+    monkeypatch.setattr(accessor, "_media_environment", lambda: (disk.file_system(), "posix", None))
+    try:
+        found = states(graph(entry(path="scan:01.jpg", sha256=sha256_of(b"invented scan"))))
+    finally:
+        accessor.forget()
+    assert [(s.problem, s.stored) for s in found] == [(None, "scan:01.jpg")]
+
+
+@pytest.mark.parametrize("refused", ["Living" + chr(92), "Private/Living", ".", "Other; Living."])
+def test_y3_a_bad_refused_entry_refuses_every_entry_at_the_proposal(
+    install: Any, refused: str
+) -> None:
+    """M9 fix round 3, Y3: an entry that is not one folder name refuses every
+    media entry, before any disk read."""
+    tree, disk = world()
+    install(tree, disk, refused=refused)
+    found = states(graph(entry(), entry(id="m2", path="Sub/b.pdf", sha256=sha256_of(PDF))))
+    assert [s.problem for s in found] == [media.REFUSED_NOT_A_NAME] * 2
+    assert disk.reads == 0

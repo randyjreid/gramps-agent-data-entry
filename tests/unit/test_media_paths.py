@@ -23,14 +23,20 @@ from typing import Any
 import pytest
 
 from gramps_live_api.host import accessor, media
-from tests.fixtures.edits import writer_module
+from tests.fixtures.edits import DbState, Log, writer_module
+from tests.fixtures.host import FakeDbState
 from tests.fixtures.media import (
     CLOUD_TAG,
+    JPEG,
     JUNCTION,
     RESOLVED_BASE,
     SYMLINK,
     FakeDisk,
     FakeMedia,
+    Holder,
+    MediaTree,
+    install_media_gramps,
+    md5_of,
     nt_base,
     posix_base,
     sha256_of,
@@ -117,7 +123,7 @@ def test_a_unc_base_resolves() -> None:
         ("", media.PATH_EMPTY),
         ("  ", media.PATH_EMPTY),
         ("https://example.invalid/a.jpg", media.PATH_URL),
-        ("file:a.jpg", media.PATH_URL),
+        ("file:a.jpg", media.PATH_BAD_NAME),
         ("Q:a.jpg", media.PATH_DRIVE_RELATIVE),
         (BACKSLASH + "a.jpg", media.PATH_DRIVE_RELATIVE),
         ("/a.jpg", media.PATH_DRIVE_RELATIVE),
@@ -131,7 +137,7 @@ def test_a_unc_base_resolves() -> None:
         (windows_path("Invented-Archive", "a.jpg", drive="Q"), media.PATH_OUTSIDE),
         (windows_path("Invented-Archive", "Evidence", drive="Q"), media.PATH_IS_BASE),
         ("Sub/a.jpg:stream", media.PATH_BAD_NAME),
-        ("a.jpg:stream", media.PATH_URL),
+        ("a.jpg:stream", media.PATH_BAD_NAME),
         ("Sub./a.jpg", media.PATH_BAD_NAME),
         ("Sub /a.jpg", media.PATH_BAD_NAME),
         ("a\x00.jpg", media.PATH_BAD_NAME),
@@ -688,3 +694,157 @@ def test_held_identity_and_the_read_rule_differ_only_on_drive_relative_paths(
         assert stored[0].isalpha() and stored[1] == ":", stored
         assert stored[2:3] not in ("/", BACKSLASH), stored
         assert media.is_anchored(stored, flavour) and not media.is_rooted(stored, flavour)
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 3, Y2: a web address is only what Gramps 6.0.8 treats as one
+# ---------------------------------------------------------------------------
+
+_Y2_ROWS = [
+    # (path, nt rule or parts, posix rule or parts)
+    ("https://example.invalid/a.jpg", media.PATH_URL, media.PATH_URL),
+    ("http://example.invalid/a.jpg", media.PATH_URL, media.PATH_URL),
+    ("scan:01.jpg", media.PATH_BAD_NAME, ("scan:01.jpg",)),
+    ("file:a.jpg", media.PATH_BAD_NAME, ("file:a.jpg",)),
+    ("mailto:x", media.PATH_BAD_NAME, ("mailto:x",)),
+    ("ftp://example.invalid/a.jpg", media.PATH_BAD_NAME, ("ftp:", "example.invalid", "a.jpg")),
+    ("HTTPS://example.invalid/a.jpg", media.PATH_BAD_NAME, ("HTTPS:", "example.invalid", "a.jpg")),
+    ("Census/page:3.jpg", media.PATH_BAD_NAME, ("Census", "page:3.jpg")),
+]
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_y2_only_http_and_https_are_web_addresses(flavour: str) -> None:
+    resolved = base(flavour)
+    for path, nt_answer, posix_answer in _Y2_ROWS:
+        expected = nt_answer if flavour == "nt" else posix_answer
+        got = rule_of(lambda path=path: media.relative_parts(path, resolved, flavour))
+        if got is None:
+            got_parts: Any = media.relative_parts(path, resolved, flavour)
+            assert got_parts == expected, (flavour, path)
+        else:
+            assert got == expected, (flavour, path)
+    assert media.WEB_PREFIXES == ("http://", "https://")
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_y2_the_web_address_rule_agrees_with_the_writers_twin(flavour: str) -> None:
+    resolved = base(flavour)
+    twin_base = WRITER.media_base(nt_base() if flavour == "nt" else posix_base(), flavour)
+    for path, _nt, _posix in _Y2_ROWS:
+        assert media.is_web_address(path) is WRITER._media_is_url(path), path
+        ours: Any
+        try:
+            ours = media.relative_parts(path, resolved, flavour)
+        except media.MediaRefused as refusal:
+            ours = refusal.rule
+        try:
+            theirs: Any = WRITER.media_relative_parts(path, twin_base, flavour)
+        except WRITER.MediaRefused as refusal:
+            theirs = refusal.rule
+        assert ours == theirs, path
+        assert media.held_identity(path, resolved, flavour) == WRITER.media_held_identity(
+            path, twin_base, flavour
+        ), path
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 3, Y3: a refused-folder entry is ONE plain folder name, or refuses
+# ---------------------------------------------------------------------------
+
+_NOT_ONE_NAME = {
+    "nt": [
+        "99_Living" + BACKSLASH,
+        "Private/Living",
+        "a" + BACKSLASH + "b",
+        ".",
+        "..",
+        "Living.",
+        "Living ;Liv:ing",
+        "Other; Liv?ing",
+    ],
+    "posix": ["99_Living/", "Private/Living", ".", "..", "Other; ..", "a\x00b"],
+}
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_y3_an_entry_that_is_not_one_folder_name_refuses(flavour: str) -> None:
+    for raw in _NOT_ONE_NAME[flavour]:
+        got = rule_of(lambda raw=raw: media.refused_names(raw, flavour))
+        assert got == media.REFUSED_NOT_A_NAME, raw
+
+
+def test_y3_posix_accepts_a_backslash_in_an_entry() -> None:
+    """Under posix ``\\`` is part of a name, so ``a\\b`` is one folder name."""
+    assert media.refused_names("a" + BACKSLASH + "b ; Living", "posix") == frozenset(
+        {"a" + BACKSLASH + "b", "Living"}
+    )
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_m9_the_refused_names_twin_agrees_on_invalid_entries(flavour: str) -> None:
+    for raw in _NOT_ONE_NAME["nt"] + _NOT_ONE_NAME["posix"] + ["Living", " A ; B "]:
+        assert rule_of(lambda raw=raw: media.refused_names(raw, flavour)) == writer_rule_of(
+            lambda raw=raw: WRITER.media_refused_names(raw, flavour)
+        ), raw
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 3, Y1: the duplicate scan, package against the writer's twin
+# ---------------------------------------------------------------------------
+
+
+class _Unreadable(FakeMedia):
+    def get_attribute_list(self) -> list[Any]:
+        raise RuntimeError("this media object cannot be read")
+
+
+_DUPLICATE_CASES = {
+    "private attribute on public media": lambda: FakeMedia(
+        "H_O1", "O9007", path="x", sha256=sha256_of(JPEG), sha256_private=True
+    ),
+    "public attribute": lambda: FakeMedia("H_O1", "O9007", path="x", sha256=sha256_of(JPEG)),
+    "private media by path": lambda: FakeMedia("H_O1", "O9007", path="Sub/a.jpg", private=True),
+    "public media by md5": lambda: FakeMedia("H_O1", "O9007", path="x", checksum=md5_of(JPEG)),
+    "unreadable record": lambda: _Unreadable("H_O1", "O9007", path="x"),
+    "unrelated": lambda: FakeMedia("H_O1", "O9007", path="other.jpg", checksum="00"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DUPLICATE_CASES))
+def test_m9_the_duplicate_scan_agrees_with_the_writers_twin(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The package (``_media_held`` through ``resolve_nodes``) and the writer
+    (``_media_duplicate`` through ``media_befores``) give the same refusal text."""
+    disk = FakeDisk()
+    disk.file("Sub", "a.jpg", data=JPEG)
+    tree = MediaTree(
+        Holder("H_C1", "C9001", "citation"), held=(_DUPLICATE_CASES[case](),), mediapath=nt_base()
+    )
+    entry = dict(id="m1", path="Sub/a.jpg", sha256=sha256_of(JPEG), attach_to=["c1"])
+    graph = dict(citations=[dict(id="c1", gramps_id="C9001")], media=[entry])
+    accessor.bind(FakeDbState(db=tree))
+    monkeypatch.setattr(accessor, "_media_environment", lambda: (disk.file_system(), "nt", None))
+    try:
+        ours = accessor.resolve_nodes(graph).refusal()
+    finally:
+        accessor.forget()
+    install_media_gramps(monkeypatch, Log())
+    monkeypatch.setattr(WRITER, "_media_files", disk.writer_files)
+    monkeypatch.setattr(WRITER, "_media_flavour", lambda: "nt")
+    bound = dict(graph, media=[dict(entry, matched=media.resolve_base(nt_base(), "nt").digest)])
+    try:
+        WRITER.media_befores(DbState(tree), bound, None)
+        theirs = None
+    except WRITER.StaleMedia as stale:
+        theirs = str(stale)
+    assert ours == theirs, case
+    expected = {
+        "private attribute on public media": media.ALREADY_HELD,
+        "public attribute": media.ALREADY_HELD + " as O9007",
+        "private media by path": media.ALREADY_HELD,
+        "public media by md5": media.ALREADY_HELD + " as O9007",
+        "unreadable record": media.NOT_CHECKED,
+    }.get(case)
+    assert ours == (None if expected is None else f"media 'm1': {expected}. Nothing was written.")
