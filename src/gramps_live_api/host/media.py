@@ -405,7 +405,12 @@ def _os_path(base: Base, parts: Iterable[str], flavour: str) -> str:
     separator = "\\" if flavour == "nt" else "/"
     if flavour == "nt":
         root = base.root.replace("/", "\\")
-        return separator.join([root, *base.parts, *parts])
+        names = [*base.parts, *parts]
+        # ⛔ A drive letter and colon ALONE is that drive's CURRENT folder, not its
+        # root (M9 fix round 4): with no names at all, the root keeps its separator.
+        if not names:
+            return root + separator
+        return separator.join([root, *names])
     return "/" + "/".join([*base.parts, *parts])
 
 

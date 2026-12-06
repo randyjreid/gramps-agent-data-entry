@@ -3109,7 +3109,13 @@ def media_check_refused(parts, refused, flavour):
 def _media_os_path(base, parts, flavour):
     root, base_parts = base[0], base[1]
     if flavour == "nt":
-        return "\\".join([root.replace("/", "\\"), *base_parts, *parts])
+        names = [*base_parts, *parts]
+        # ⛔ The twin of ``media._os_path`` (M9 fix round 4): a drive letter and
+        # colon alone is that drive's current folder, so a root with no names
+        # keeps its separator.
+        if not names:
+            return root.replace("/", "\\") + "\\"
+        return "\\".join([root.replace("/", "\\"), *names])
     return "/" + "/".join([*base_parts, *parts])
 
 
