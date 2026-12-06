@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from gramps_live_api.host import media
+from gramps_live_api.host import accessor, media
 from tests.fixtures.edits import writer_module
 from tests.fixtures.media import (
     CLOUD_TAG,
@@ -30,6 +30,7 @@ from tests.fixtures.media import (
     RESOLVED_BASE,
     SYMLINK,
     FakeDisk,
+    FakeMedia,
     nt_base,
     posix_base,
     sha256_of,
@@ -636,3 +637,54 @@ def test_a_real_trailing_dot_alias_of_a_refused_folder_is_refused(tmp_path: Path
         )
         == media.NOT_OWN_NAME
     )
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 2: the read's rule (is_rooted) and held_identity's (is_anchored)
+# ---------------------------------------------------------------------------
+
+_DRIVE = "Q" + ":"
+_ROW_TABLE = sorted(
+    set(_PATHS)
+    | {lead + path for lead in ("/", BACKSLASH, BACKSLASH * 2, "//") for path in _PATHS[:300]}
+    | {_DRIVE + "dir/x.jpg", _DRIVE + "x.jpg", _DRIVE + "/dir/x.jpg", _DRIVE}
+)
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_the_read_rule_shows_one_name_for_a_rooted_path(
+    flavour: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over the generated table: a path the read calls rooted is shown as ONE name
+    (no separator of the flavour left in it); any other is shown exactly as held."""
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: flavour)
+    separators = (BACKSLASH, "/") if flavour == "nt" else ("/",)
+    assert len(_ROW_TABLE) > 1000
+    for stored in _ROW_TABLE:
+        shown, rooted = accessor._media_path_shown(FakeMedia(path=stored))
+        assert rooted is media.is_rooted(stored, flavour), stored
+        if rooted:
+            assert not any(separator in shown for separator in separators), stored
+        else:
+            assert shown == stored, stored
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_held_identity_and_the_read_rule_differ_only_on_drive_relative_paths(
+    flavour: str,
+) -> None:
+    """``is_anchored`` (the duplicate scan) and ``is_rooted`` (the read) agree on
+    every row but an nt drive letter with no separator after it."""
+    differing = [
+        stored
+        for stored in _ROW_TABLE
+        if media.is_anchored(stored, flavour) != media.is_rooted(stored, flavour)
+    ]
+    if flavour == "posix":
+        assert differing == []
+        return
+    assert differing, "the table holds no drive-relative row, so this proves nothing"
+    for stored in differing:
+        assert stored[0].isalpha() and stored[1] == ":", stored
+        assert stored[2:3] not in ("/", BACKSLASH), stored
+        assert media.is_anchored(stored, flavour) and not media.is_rooted(stored, flavour)

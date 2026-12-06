@@ -289,6 +289,45 @@ def test_m8_a_posix_absolute_path_keeps_its_file_name_only(
     assert record.detail["path"] == "oath.jpg" and record.detail["absolute"] is True
 
 
+_DRIVE = "C" + ":"
+"""A drive letter and colon, assembled, as the guard requires."""
+
+
+@pytest.mark.parametrize("stored", [_DRIVE + "dir/x.jpg", _DRIVE + "x.jpg"])
+def test_m8_under_nt_a_drive_relative_path_is_shown_in_full(
+    bind: Any, monkeypatch: pytest.MonkeyPatch, stored: str
+) -> None:
+    """M9 fix round 2 (Codex r2 [P2]): a drive letter with no separator after it
+    is not rooted (Gramps' ``isabs`` agrees), so it is shown in full with no
+    ``absolute``, exactly as before fix round 1."""
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "nt")
+    bind(MediaTree(held=(held(path=stored, description=""),)))
+    record = accessor.read_record("O9001", "media")
+    assert record.detail["path"] == stored and "absolute" not in record.detail
+
+
+@pytest.mark.parametrize("stored", [_DRIVE + "dir/x.jpg", _DRIVE + "x.jpg"])
+def test_m8_under_posix_a_drive_shaped_relative_path_is_shown_in_full(
+    bind: Any, monkeypatch: pytest.MonkeyPatch, stored: str
+) -> None:
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "posix")
+    bind(MediaTree(held=(held(path=stored, description=""),)))
+    record = accessor.read_record("O9001", "media")
+    assert record.detail["path"] == stored and "absolute" not in record.detail
+
+
+@pytest.mark.parametrize(
+    "stored", [_DRIVE + "/dir/x.jpg", _DRIVE + _BACKSLASH + "dir" + _BACKSLASH + "x.jpg"]
+)
+def test_m8_under_nt_a_rooted_drive_path_shows_its_file_name_only(
+    bind: Any, monkeypatch: pytest.MonkeyPatch, stored: str
+) -> None:
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "nt")
+    bind(MediaTree(held=(held(path=stored, description=""),)))
+    record = accessor.read_record("O9001", "media")
+    assert record.detail["path"] == "x.jpg" and record.detail["absolute"] is True
+
+
 def test_the_reads_flavour_follows_the_host() -> None:
     import os
 
