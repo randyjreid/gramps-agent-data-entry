@@ -1,9 +1,11 @@
 """M9: the rules for linking a file ALREADY ON DISK to a record (plan M9, gap G8).
 
-⛔ **Nothing here copies, moves, renames or downloads anything** (OQ-2, ruling
-R5: no custody). The only file I/O is ``lstat`` on each name below the tree's
-media base path, one listing of each folder on the way down, and one bounded
-read of the file to hash it.
+⛔ **Nothing here copies, moves or renames anything** (OQ-2, ruling R5: no
+custody). The only file I/O is ``lstat`` on each name below the tree's media
+base path, one listing of each folder on the way down, one question to the
+file's drive when its link count is 0 (#364), and one bounded read of the file
+to hash it. The bounded read may make a sync client download a file kept
+online only.
 
 ⭐ **The definition of every check comes from the specification, never from the
 running interpreter.** ``flavour`` (``"nt"`` or ``"posix"``) is a parameter, and
@@ -55,8 +57,12 @@ FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
 CLOUD_ATTRIBUTES = (
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
 )
-"""OQ-8: a file carrying any of these is not stored on this computer, and is
-refused BEFORE it is opened, so reading it never downloads it."""
+"""OQ-8: a file carrying any of these is not stored on this computer. A file its
+sync client MARKS is refused before it is opened."""
+
+FILE_SUPPORTS_HARD_LINKS = 0x00400000
+"""#364: Windows' published volume flag (``GetVolumeInformationByHandleW``). A
+drive without it cannot give a file a second hard-link name."""
 
 CHUNK = 1024 * 1024
 
@@ -85,6 +91,7 @@ NOT_OWN_NAME = "a part of the path is not that folder's or file's own name"
 MISSING = "the file cannot be found or read"
 NOT_A_FILE = "the path is a folder, not a file"
 SECOND_NAME = "the file has a second name (a hard link)"
+LINKS_UNREPORTED = "the file's drive does not report how many names the file has"
 CLOUD_ONLY = "the file is not stored on this computer (cloud-only)"
 EMPTY = "the file is empty"
 TOO_BIG = "the file is over 100 MB"
@@ -150,6 +157,10 @@ class FileSystem:
     lstat: Callable[[str], Any]
     listdir: Callable[[str], Iterable[str]]
     open: Callable[[str], Any]
+    hard_links: Callable[[str], bool | None] | None = None
+    """Can the file's drive hold hard links? ``True``, ``False``, or ``None`` for no
+    answer (#364). Asked only for a file whose link count is 0. Left unset, nothing
+    is asked and a count of 0 is refused as ``LINKS_UNREPORTED``."""
 
 
 def real_file_system() -> FileSystem:
@@ -160,7 +171,95 @@ def real_file_system() -> FileSystem:
         lstat=os.lstat,
         listdir=os.listdir,
         open=lambda path: open(path, "rb"),  # noqa: SIM115 -- closed by the reader
+        hard_links=volume_has_hard_links,
     )
+
+
+_FILE_READ_ATTRIBUTES = 0x80
+_FILE_SHARE_ALL = 0x1 | 0x2 | 0x4
+_OPEN_EXISTING = 3
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+
+def volume_has_hard_links(path: str) -> bool | None:
+    """Does the drive holding ``path`` say it can hold hard links (#364)?
+
+    ⭐ The handle is opened with the access ``os.lstat`` uses (read attributes,
+    backup semantics, the reparse point itself), so the file's data is not read
+    and a sync client has nothing to download. The answer is Windows' published
+    ``FILE_SUPPORTS_HARD_LINKS`` flag of the volume.
+
+    ⛔ **Any failure, and every platform but Windows, is ``None``**, which
+    refuses. No error's text is read: it carries the path (Y4).
+    """
+    import os
+
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+        create = kernel32.CreateFileW
+        create.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create.restype = wintypes.HANDLE
+        volume = kernel32.GetVolumeInformationByHandleW
+        volume.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        volume.restype = wintypes.BOOL
+        close = kernel32.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        handle = create(
+            path,
+            _FILE_READ_ATTRIBUTES,
+            _FILE_SHARE_ALL,
+            None,
+            _OPEN_EXISTING,
+            _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            flags = wintypes.DWORD(0)
+            if not volume(handle, None, 0, None, None, ctypes.byref(flags), None, 0):
+                return None
+            return bool(flags.value & FILE_SUPPORTS_HARD_LINKS)
+        finally:
+            close(handle)
+    except Exception:
+        return None
+
+
+def _no_hard_links(files: FileSystem, path: str) -> bool:
+    """True only on a definite "no" from the drive; no way to ask, or any failure, is not one."""
+    ask = files.hard_links
+    if ask is None:
+        return False
+    try:
+        return ask(path) is False
+    except Exception:
+        # ⛔ Y4: the exception's text carries the full path. It is never read.
+        return False
 
 
 def normcase(text: str, flavour: str) -> str:
@@ -439,7 +538,8 @@ def check_file(
     Rule 4 (Y2): no name strictly below the base is a junction or symbolic link,
     every name is the entry its folder lists (so a short ``8.3`` spelling or a
     stripped trailing dot cannot stand in for a refused folder), and the file has
-    exactly one name. With these, the names below the base are the file's real
+    exactly one name, or (nt only, a link count of 0) its drive says it cannot
+    hold a second (#364). With these, the names below the base are the file's real
     and only location, so rule 5 (refused folders) closes. The base and
     everything above it are not checked.
     """
@@ -464,7 +564,13 @@ def check_file(
             raise MediaRefused(NOT_A_FILE)
         if not stat.S_ISREG(status.st_mode):
             raise MediaRefused(MISSING)
-        if int(status.st_nlink) != 1:
+        links = int(status.st_nlink)
+        if links == 0:
+            # ⭐ #364: a drive that cannot hold hard links cannot give the file a
+            # second name, whatever count it reports. Any other 0 is refused.
+            if not (flavour == "nt" and _no_hard_links(files, folder)):
+                raise MediaRefused(LINKS_UNREPORTED)
+        elif links != 1:
             raise MediaRefused(SECOND_NAME)
         if flavour == "nt" and int(getattr(status, "st_file_attributes", 0) or 0) & (
             CLOUD_ATTRIBUTES

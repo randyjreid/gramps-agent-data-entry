@@ -653,8 +653,9 @@ record you cannot see says only that.
 PROPOSE_MEDIA_DESCRIPTION = """\
 Link files ALREADY ON THIS COMPUTER (a scan, a photo, a PDF page) to
 records as Gramps media, as ONE graph. Writes nothing; returns a proposal id
-and a preview. Then approve_document. The file is never copied, moved,
-renamed or downloaded: the tree records where it is.
+and a preview. Then approve_document. The file is never copied, moved or
+renamed: the tree records where it is. Checking a file reads it, so a sync
+client downloads a file kept online only.
 
 The graph is the propose_document graph plus "media", a list. Each entry has
 "id" (yours), "path", "sha256", "attach_to" (ids), and optionally
@@ -664,8 +665,10 @@ The graph is the propose_document graph plus "media", a list. Each entry has
    path for relative media paths"), or a full path inside it. REFUSED: a path
    outside it, any ".." part, a junction or symbolic link below the base
    path, a folder the owner has refused, and a file that is missing, empty,
-   over 100 MB, has a second name (a hard link), or is not stored on this
-   computer (cloud-only). A refusal names the entry's id, never its path.
+   over 100 MB, has a second name (a hard link) or no count of its names
+   (unless on Windows its drive says it cannot hold hard links), or is marked
+   cloud-only by its sync client (Google Drive for desktop marks none). A
+   refusal names the entry's id, never its path.
  sha256: the file's SHA-256, 64 hex digits. The server reads the file and
    refuses if it differs, and reads it again before writing.
  attach_to: local ids of nodes in this graph, at least one a citation; the
@@ -924,7 +927,8 @@ class Tools:
         the tree's media base path by its digest (Y1).
 
         ⛔ **``edits`` is refused by name**, naming the edit tools, and nothing on
-        disk is ever copied, moved, renamed or downloaded (OQ-2).
+        disk is ever copied, moved or renamed (OQ-2). Checking a file reads it,
+        so a sync client downloads a file kept online only.
         """
         if isinstance(graph, dict) and "edits" in graph:
             raise ToolRefusal(EDITS_BELONG_ELSEWHERE_THAN_PROPOSE_MEDIA)

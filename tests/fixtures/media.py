@@ -108,6 +108,9 @@ SYMLINK = 0xA000000C
 CLOUD_TAG = 0x9000001A
 """A cloud-files reparse tag: NOT a name surrogate, so not refused as a junction."""
 
+NO_ANSWER = object()
+"""``FakeDisk(hard_links=NO_ANSWER)``: the drive is asked and answers ``None``."""
+
 
 class FakeDisk:
     """Folders and files keyed by path; ``lstat``, ``listdir`` and ``open`` read them.
@@ -116,14 +119,21 @@ class FakeDisk:
     Windows does, but ``listdir`` of its folder lists only the real name.
     ``fail`` maps an operation to an exception it raises, carrying the path
     in its text the way an ``OSError`` does (M10).
+
+    ``hard_links`` is what the drive answers when asked whether it can hold hard
+    links (#364): ``None`` (the default) gives no way to ask at all, the shape
+    every disk had before; ``True``, ``False`` or ``NO_ANSWER`` is answered, and
+    every path asked is recorded in ``asked``.
     """
 
-    def __init__(self, flavour: str = "nt") -> None:
+    def __init__(self, flavour: str = "nt", *, hard_links: Any = None) -> None:
         self.flavour = flavour
         self.nodes: dict[str, dict[str, Any]] = {}
         self.aliases: dict[str, str] = {}
         self.fail: dict[str, BaseException] = {}
         self.reads = 0
+        self.hard_links = hard_links
+        self.asked: list[str] = []
         base = nt_base() if flavour == "nt" else posix_base()
         self.root = base
         root_parts = self._split(base)
@@ -233,11 +243,24 @@ class FakeDisk:
         self.reads += 1
         return io.BytesIO(self._node(path)["data"])
 
-    def file_system(self) -> media.FileSystem:
-        return media.FileSystem(lstat=self.lstat, listdir=self.listdir, open=self.open)
+    def volume_has_hard_links(self, path: str) -> bool | None:
+        self.asked.append(path)
+        return None if self.hard_links is NO_ANSWER else bool(self.hard_links)
 
-    def writer_files(self) -> tuple[Any, Any, Any]:
-        return (self.lstat, self.listdir, self.open)
+    def file_system(self) -> media.FileSystem:
+        if self.hard_links is None:
+            return media.FileSystem(lstat=self.lstat, listdir=self.listdir, open=self.open)
+        return media.FileSystem(
+            lstat=self.lstat,
+            listdir=self.listdir,
+            open=self.open,
+            hard_links=self.volume_has_hard_links,
+        )
+
+    def writer_files(self) -> tuple[Any, ...]:
+        if self.hard_links is None:
+            return (self.lstat, self.listdir, self.open)
+        return (self.lstat, self.listdir, self.open, self.volume_has_hard_links)
 
 
 # ---------------------------------------------------------------------------

@@ -515,7 +515,8 @@ one, leave its attach out: attaching it again is refused.
 
 `propose_media` takes the `propose_document` graph plus `media`, a list of files already on this
 computer, each linked to a citation and optionally to events or people. **Nothing on disk is
-copied, moved, renamed or downloaded**: the tree records where the file is.
+copied, moved or renamed**: the tree records where the file is. Checking a file reads it, so a
+sync client downloads a file kept online only.
 
 - **Set the tree's media base path first** (Gramps Preferences, "Base path for relative media
   paths"), as a full path. With none set, or a relative one, every file is refused.
@@ -524,9 +525,11 @@ copied, moved, renamed or downloaded**: the tree records where the file is.
   and `date`.
 - Refused: a path outside the base path or with a `..` part; a junction or symbolic link below the
   base path; a name that is not the folder's or file's own (a short `8.3` spelling, a trailing dot);
-  a file that is missing, empty, over 100 MB, has a second name (a hard link) or is cloud-only; a
-  file the tree already holds; and a path through a folder the owner has refused. A refusal names
-  the entry's id and the rule, never the path.
+  a file that is missing, empty, over 100 MB, has a second name (a hard link) or no count of its
+  names (unless on Windows its drive says it cannot hold hard links), or is marked cloud-only by
+  its sync client (Google Drive for desktop marks none); a file the tree already holds; and a path
+  through a folder the owner has refused. A refusal names the entry's id and the rule, never the
+  path.
 - **Refused folders** are set in the configuration file beside `copy_path`, as
   `media_refused_folders`: folder names separated by `;`, matched below the base path whatever
   their case. Each entry is ONE folder name, and spaces around it are ignored. An entry that

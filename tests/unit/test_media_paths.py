@@ -29,6 +29,7 @@ from tests.fixtures.media import (
     CLOUD_TAG,
     JPEG,
     JUNCTION,
+    NO_ANSWER,
     RESOLVED_BASE,
     SYMLINK,
     FakeDisk,
@@ -951,3 +952,170 @@ def test_m9_the_os_path_agrees_with_the_writers_twin(raw: str, flavour: str) -> 
         assert media._os_path(resolved, parts, flavour) == WRITER._media_os_path(
             twin, parts, flavour
         ), (raw, parts)
+
+
+# ---------------------------------------------------------------------------
+# #364: a link count of 0 is accepted only where the drive says it has no hard links
+# ---------------------------------------------------------------------------
+
+_SUB_A = ("Sub", "a.jpg")
+
+
+def _ours(disk: FakeDisk, files: Any = None) -> Any:
+    try:
+        facts = media.check_file(
+            media.resolve_base(disk.root, disk.flavour),
+            _SUB_A,
+            disk.flavour,
+            disk.file_system() if files is None else files,
+            refused=frozenset(),
+        )
+    except media.MediaRefused as refusal:
+        return refusal.rule
+    return (facts.size, facts.sha256, facts.md5)
+
+
+def _theirs(disk: FakeDisk, files: Any = None) -> Any:
+    try:
+        return WRITER.media_check_file(
+            WRITER.media_base(disk.root, disk.flavour),
+            _SUB_A,
+            disk.flavour,
+            disk.writer_files() if files is None else files,
+            frozenset(),
+        )
+    except WRITER.MediaRefused as refusal:
+        return refusal.rule
+
+
+def test_364_a_count_of_0_on_a_drive_without_hard_links_is_accepted() -> None:
+    disk = FakeDisk("nt", hard_links=False)
+    disk.file(*_SUB_A, data=JPEG, nlink=0)
+    expected = (len(JPEG), sha256_of(JPEG), md5_of(JPEG))
+    assert _ours(disk) == expected
+    assert _theirs(disk) == expected
+    # ⭐ The drive is asked about the file's own path, the one ``open`` reads.
+    assert disk.asked == [disk.path(*_SUB_A)] * 2
+
+
+@pytest.mark.parametrize("answer", [True, NO_ANSWER], ids=["has hard links", "no answer"])
+def test_364_a_count_of_0_on_a_drive_that_does_not_say_no_is_unreported(answer: Any) -> None:
+    disk = FakeDisk("nt", hard_links=answer)
+    disk.file(*_SUB_A, nlink=0)
+    assert _ours(disk) == media.LINKS_UNREPORTED
+    assert _theirs(disk) == media.LINKS_UNREPORTED
+
+
+def test_364_a_count_of_0_with_no_way_to_ask_is_unreported_never_missing() -> None:
+    """Y1 and Y2: a 3-field ``FileSystem`` and a 3-tuple ask nothing and refuse."""
+    disk = FakeDisk("nt")
+    disk.file(*_SUB_A, nlink=0)
+    three_fields = media.FileSystem(lstat=disk.lstat, listdir=disk.listdir, open=disk.open)
+    assert three_fields.hard_links is None
+    assert _ours(disk, three_fields) == media.LINKS_UNREPORTED
+    assert _theirs(disk, (disk.lstat, disk.listdir, disk.open)) == media.LINKS_UNREPORTED
+    assert disk.reads == 0
+
+
+def test_364_a_failing_question_is_unreported_and_names_no_path() -> None:
+    disk = FakeDisk("nt")
+    disk.file(MARKER, "a.jpg", nlink=0)
+
+    def fails(path: str) -> bool:
+        raise OSError(5, "denied", path)
+
+    refusals = []
+    for call in (
+        lambda: media.check_file(
+            media.resolve_base(disk.root, "nt"),
+            (MARKER, "a.jpg"),
+            "nt",
+            media.FileSystem(disk.lstat, disk.listdir, disk.open, hard_links=fails),
+            refused=frozenset(),
+        ),
+        lambda: WRITER.media_check_file(
+            WRITER.media_base(disk.root, "nt"),
+            (MARKER, "a.jpg"),
+            "nt",
+            (disk.lstat, disk.listdir, disk.open, fails),
+            frozenset(),
+        ),
+    ):
+        try:
+            call()
+        except (media.MediaRefused, WRITER.MediaRefused) as refusal:
+            refusals.append(refusal)
+    assert [refusal.rule for refusal in refusals] == [media.LINKS_UNREPORTED] * 2
+    for refusal in refusals:
+        assert MARKER not in str(refusal) and refusal.__cause__ is None
+
+
+def test_364_posix_rules_never_accept_a_count_of_0() -> None:
+    disk = FakeDisk("posix", hard_links=False)
+    disk.file(*_SUB_A, nlink=0)
+    assert _ours(disk) == media.LINKS_UNREPORTED
+    assert _theirs(disk) == media.LINKS_UNREPORTED
+    assert disk.asked == []
+
+
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_364_a_count_of_2_is_a_second_name_and_the_drive_is_not_asked(flavour: str) -> None:
+    disk = FakeDisk(flavour, hard_links=False)
+    disk.file(*_SUB_A, nlink=2)
+    assert _ours(disk) == media.SECOND_NAME
+    assert _theirs(disk) == media.SECOND_NAME
+    assert disk.asked == []
+
+
+@pytest.mark.parametrize("answer", [True, False, NO_ANSWER])
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_364_a_count_of_1_never_asks_the_drive(flavour: str, answer: Any) -> None:
+    disk = FakeDisk(flavour, hard_links=answer)
+    disk.file(*_SUB_A, data=JPEG)
+    assert _ours(disk) == _theirs(disk) == (len(JPEG), sha256_of(JPEG), md5_of(JPEG))
+    assert disk.asked == []
+
+
+@pytest.mark.parametrize(
+    "answer", [False, True, NO_ANSWER, None], ids=["says no", "says yes", "no answer", "no 4th"]
+)
+@pytest.mark.parametrize("flavour", media.FLAVOURS)
+def test_m9_the_count_of_0_rule_agrees_with_the_writers_twin(flavour: str, answer: Any) -> None:
+    disk = FakeDisk(flavour, hard_links=answer)
+    disk.file(*_SUB_A, data=JPEG, nlink=0)
+    ours, theirs = _ours(disk), _theirs(disk)
+    assert ours == theirs
+    if flavour == "nt" and answer is False:
+        assert ours == (len(JPEG), sha256_of(JPEG), md5_of(JPEG))
+    else:
+        assert ours == media.LINKS_UNREPORTED
+
+
+def test_m9_the_hard_link_flag_is_the_same_in_both_copies() -> None:
+    assert media.FILE_SUPPORTS_HARD_LINKS == 0x00400000
+    assert WRITER.FILE_SUPPORTS_HARD_LINKS == media.FILE_SUPPORTS_HARD_LINKS
+
+
+def test_364_the_real_file_systems_ask_the_drive() -> None:
+    assert media.real_file_system().hard_links is media.volume_has_hard_links
+    files = WRITER._media_files()
+    assert len(files) == 4 and files[3] is WRITER._media_volume_has_hard_links
+
+
+@windows_only
+def test_364_the_real_call_finds_hard_links_on_ntfs(tmp_path: Path) -> None:
+    target = tmp_path / "a.jpg"
+    target.write_bytes(b"invented")
+    assert media.volume_has_hard_links(str(target)) is True
+    assert WRITER._media_volume_has_hard_links(str(target)) is True
+    missing = str(tmp_path / "not-there.jpg")
+    assert media.volume_has_hard_links(missing) is None
+    assert WRITER._media_volume_has_hard_links(missing) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the off-Windows answer, on other runners")
+def test_364_off_windows_the_drive_is_never_said_to_lack_hard_links(tmp_path: Path) -> None:
+    target = tmp_path / "a.jpg"
+    target.write_bytes(b"invented")
+    assert media.volume_has_hard_links(str(target)) is None
+    assert WRITER._media_volume_has_hard_links(str(target)) is None
