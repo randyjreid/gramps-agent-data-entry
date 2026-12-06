@@ -77,6 +77,9 @@ PATH_OUTSIDE = "the path is outside the tree's media base path"
 PATH_IS_BASE = "the path names the media base folder itself, not a file"
 REFUSED_FOLDER = "the path goes through a folder the owner has refused"
 REFUSED_UNREADABLE = "the owner's list of refused folders could not be read"
+REFUSED_NOT_A_NAME = (
+    "the owner's list of refused folders holds an entry that is not one folder name"
+)
 REDIRECTED = "a folder or the file below the media base path is a junction or symbolic link"
 NOT_OWN_NAME = "a part of the path is not that folder's or file's own name"
 MISSING = "the file cannot be found or read"
@@ -91,7 +94,18 @@ ALREADY_HELD = "the file is already in the tree"
 SAME_FILE = "two entries name one file"
 
 _NT_SEPARATORS = "\\/"
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
+WEB_PREFIXES = ("http://", "https://")
+"""⭐ What Gramps 6.0.8 itself treats as a web address (``media_path_full`` and
+``get_type``: ``startswith(("http://", "https://"))``, case-sensitive). Anything
+else is a path Gramps joins to the base (M9 fix round 3); a colon in an nt name
+is refused anyway, as not a plain name."""
+
+
+def is_web_address(text: str) -> bool:
+    """Gramps' own rule: ``http://`` or ``https://`` at the start, as written."""
+    return text.startswith(WEB_PREFIXES)
+
+
 _NT_DRIVE = re.compile(r"[A-Za-z]:")
 _NT_FORBIDDEN = frozenset('<>:"|?*')
 
@@ -250,7 +264,7 @@ def relative_parts(path: Any, base: Base, flavour: str) -> tuple[str, ...]:
     """
     if not isinstance(path, str) or not path.strip():
         raise MediaRefused(PATH_EMPTY)
-    if _URL.match(path):
+    if is_web_address(path):
         raise MediaRefused(PATH_URL)
     if flavour == "nt":
         if len(path) >= 2 and path[0] in _NT_SEPARATORS and path[1] in _NT_SEPARATORS:
@@ -339,7 +353,7 @@ def held_identity(stored: Any, base: Base, flavour: str) -> str | None:
     A relative stored path resolves against the CURRENT base, as Gramps'
     ``media_path_full`` does. Used by the duplicate scan (OQ-4).
     """
-    if not isinstance(stored, str) or not stored or _URL.match(stored):
+    if not isinstance(stored, str) or not stored or is_web_address(stored):
         return None
     try:
         if flavour == "nt":
@@ -357,12 +371,27 @@ def held_identity(stored: Any, base: Base, flavour: str) -> str | None:
 
 
 def refused_names(raw: Any, flavour: str) -> frozenset[str]:
-    """OQ-6: the configured folder names, ``;``-separated, under ``normcase``."""
+    """OQ-6: the configured folder names, ``;``-separated, under ``normcase``.
+
+    ⛔ **Every entry must be ONE plain folder name** (M9 fix round 3): no
+    separator of the flavour, not ``.`` or ``..``, and a name the flavour can
+    hold. An entry such as ``Living\\`` or ``Private/Living`` could never match a
+    single name below the base, so it would silently protect nothing; it refuses
+    every media entry instead (``REFUSED_NOT_A_NAME``), never stripped or guessed.
+    """
     if raw is None:
         return frozenset()
     if not isinstance(raw, str):
         raise MediaRefused(REFUSED_UNREADABLE)
-    return frozenset(normcase(name.strip(), flavour) for name in raw.split(";") if name.strip())
+    names = [name.strip() for name in raw.split(";") if name.strip()]
+    for name in names:
+        if (
+            any(separator in name for separator in _separators(flavour))
+            or name in (".", "..")
+            or not _plain_name(name, flavour)
+        ):
+            raise MediaRefused(REFUSED_NOT_A_NAME)
+    return frozenset(normcase(name, flavour) for name in names)
 
 
 def check_refused(parts: Iterable[str], refused: frozenset[str], flavour: str) -> None:

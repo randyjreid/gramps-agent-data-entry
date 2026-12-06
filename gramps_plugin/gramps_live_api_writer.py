@@ -2920,6 +2920,9 @@ PATH_OUTSIDE = "the path is outside the tree's media base path"
 PATH_IS_BASE = "the path names the media base folder itself, not a file"
 REFUSED_FOLDER = "the path goes through a folder the owner has refused"
 REFUSED_UNREADABLE = "the owner's list of refused folders could not be read"
+REFUSED_NOT_A_NAME = (
+    "the owner's list of refused folders holds an entry that is not one folder name"
+)
 REDIRECTED = "a folder or the file below the media base path is a junction or symbolic link"
 NOT_OWN_NAME = "a part of the path is not that folder's or file's own name"
 MISSING = "the file cannot be found or read"
@@ -2990,12 +2993,9 @@ def _media_is_drive(text):
 
 
 def _media_is_url(text):
-    head = text.split(":", 1)[0] if ":" in text else ""
-    if len(head) < 2 or not (head[0].isascii() and head[0].isalpha()):
-        return False
-    return all(
-        character.isascii() and (character.isalnum() or character in "+.-") for character in head
-    )
+    """The twin of ``media.is_web_address``: Gramps 6.0.8's own rule, ``http://``
+    or ``https://`` at the start, case-sensitive (M9 fix round 3)."""
+    return text.startswith(("http://", "https://"))
 
 
 def _media_nt_root(text):
@@ -3086,9 +3086,18 @@ def media_refused_names(raw, flavour):
         return frozenset()
     if raw is REFUSED_NOT_GIVEN or not isinstance(raw, str):
         raise MediaRefused(REFUSED_UNREADABLE)
-    return frozenset(
-        _media_normcase(name.strip(), flavour) for name in raw.split(";") if name.strip()
-    )
+    names = [name.strip() for name in raw.split(";") if name.strip()]
+    separators = _NT_SEPARATORS if flavour == "nt" else "/"
+    for name in names:
+        # ⛔ The twin of ``media.refused_names`` (M9 fix round 3): one plain
+        # folder name per entry, or every media entry is refused.
+        if (
+            any(separator in name for separator in separators)
+            or name in (".", "..")
+            or not _media_plain_name(name, flavour)
+        ):
+            raise MediaRefused(REFUSED_NOT_A_NAME)
+    return frozenset(_media_normcase(name, flavour) for name in names)
 
 
 def media_check_refused(parts, refused, flavour):
@@ -3239,25 +3248,37 @@ def _media_duplicate(database, base, flavour, identity, sha256, md5):
     """
     public = ""
     found = False
+    # ⛔ No per-record ``except`` (M9 fix round 3): a media object that cannot be
+    # read raises to ``media_befores``, which refuses as "could not be checked",
+    # failing closed as the package's ``_media_held`` does.
     for media in database.iter_media():
-        try:
-            same = (
-                media_held_identity(media.get_path(), base, flavour) == identity
-                or (bool(md5) and str(media.get_checksum() or "").lower() == md5)
-                or any(
-                    str(attribute.get_type()) == SHA256_ATTRIBUTE
-                    and str(attribute.get_value() or "").lower() == sha256
-                    for attribute in media.get_attribute_list() or []
-                )
-            )
-        except Exception:
-            same = False
-        if not same:
+        by_record = media_held_identity(media.get_path(), base, flavour) == identity or (
+            bool(md5) and str(media.get_checksum() or "").lower() == md5
+        )
+        by_attribute = [
+            _media_visible(attribute)
+            for attribute in media.get_attribute_list() or []
+            if str(attribute.get_type()) == SHA256_ATTRIBUTE
+            and str(attribute.get_value() or "").lower() == sha256
+        ]
+        if not (by_record or by_attribute):
             continue
         found = True
-        if not public and not media.get_privacy():
+        # ⛔ The package's privacy rule: a public object is named for a match by
+        # path or MD5; for a match through the SHA-256 attribute only when that
+        # attribute is public too. A private one is never named, nor counted.
+        nameable = _media_visible(media) and (by_record or any(by_attribute))
+        if not public and nameable:
             public = str(media.get_gramps_id())
     return found, public
+
+
+def _media_visible(obj):
+    """The package's ``_public`` test: not marked private (no flag means public)."""
+    try:
+        return not obj.get_privacy()
+    except AttributeError:
+        return True
 
 
 def media_befores(dbstate, graph, refused_raw, files=None, flavour=None):
