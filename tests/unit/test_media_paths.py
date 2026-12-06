@@ -848,3 +848,106 @@ def test_m9_the_duplicate_scan_agrees_with_the_writers_twin(
         "unreadable record": media.NOT_CHECKED,
     }.get(case)
     assert ours == (None if expected is None else f"media 'm1': {expected}. Nothing was written.")
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 4: a drive-root base lists the drive's ROOT, never its current folder
+# ---------------------------------------------------------------------------
+
+_Q = "Q" + ":"
+_UNC_ROOT = BACKSLASH * 2 + "nas" + BACKSLASH + "share"
+_Y4_BASES = [
+    # (raw base, flavour, first folder listed, path of Sub/a.jpg)
+    (_Q + BACKSLASH, "nt", _Q + BACKSLASH, _Q + BACKSLASH + "Sub" + BACKSLASH + "a.jpg"),
+    (_Q + "/", "nt", _Q + BACKSLASH, _Q + BACKSLASH + "Sub" + BACKSLASH + "a.jpg"),
+    (
+        _Q + BACKSLASH + "Archive",
+        "nt",
+        _Q + BACKSLASH + "Archive",
+        BACKSLASH.join([_Q, "Archive", "Sub", "a.jpg"]),
+    ),
+    (_UNC_ROOT, "nt", _UNC_ROOT + BACKSLASH, BACKSLASH.join([_UNC_ROOT, "Sub", "a.jpg"])),
+    (
+        _UNC_ROOT + BACKSLASH + "Archive",
+        "nt",
+        _UNC_ROOT + BACKSLASH + "Archive",
+        BACKSLASH.join([_UNC_ROOT, "Archive", "Sub", "a.jpg"]),
+    ),
+    ("/", "posix", "/", "/Sub/a.jpg"),
+    ("/archive", "posix", "/archive", "/archive/Sub/a.jpg"),
+]
+
+
+class _RecordingDisk:
+    """A file system that records every call: one folder holding ``a.jpg``.
+
+    ⭐ No real disk is touched, so what is listed cannot depend on this machine's
+    current folder on any drive."""
+
+    def __init__(self) -> None:
+        self.listed: list[str] = []
+        self.statted: list[str] = []
+        self.opened: list[str] = []
+
+    def lstat(self, path: str) -> Any:
+        import stat as stat_module
+
+        from tests.fixtures.media import FakeStat
+
+        self.statted.append(path)
+        return FakeStat(stat_module.S_IFREG | 0o644, size=len(JPEG))
+
+    def listdir(self, path: str) -> list[str]:
+        self.listed.append(path)
+        return ["a.jpg"]
+
+    def open(self, path: str) -> Any:
+        import io
+
+        self.opened.append(path)
+        return io.BytesIO(JPEG)
+
+
+@pytest.mark.parametrize("raw", [_Q + BACKSLASH, _Q + "/"])
+def test_y4_a_drive_root_base_lists_the_root(raw: str) -> None:
+    ours = _RecordingDisk()
+    media.check_file(
+        media.resolve_base(raw, "nt"),
+        ("a.jpg",),
+        "nt",
+        media.FileSystem(lstat=ours.lstat, listdir=ours.listdir, open=ours.open),
+        refused=frozenset(),
+    )
+    theirs = _RecordingDisk()
+    WRITER.media_check_file(
+        WRITER.media_base(raw, "nt"),
+        ("a.jpg",),
+        "nt",
+        (theirs.lstat, theirs.listdir, theirs.open),
+        frozenset(),
+    )
+    for disk in (ours, theirs):
+        assert disk.listed == [_Q + BACKSLASH], raw
+        assert disk.statted == [_Q + BACKSLASH + "a.jpg"], raw
+        assert disk.opened == [_Q + BACKSLASH + "a.jpg"], raw
+
+
+@pytest.mark.parametrize(
+    ("raw", "flavour", "listed", "file"), _Y4_BASES, ids=[row[0] for row in _Y4_BASES]
+)
+def test_y4_listing_targets_and_file_paths_per_base(
+    raw: str, flavour: str, listed: str, file: str
+) -> None:
+    resolved = media.resolve_base(raw, flavour)
+    assert media._os_path(resolved, (), flavour) == listed
+    assert media._os_path(resolved, ("Sub", "a.jpg"), flavour) == file
+
+
+@pytest.mark.parametrize(("raw", "flavour"), [(row[0], row[1]) for row in _Y4_BASES])
+def test_m9_the_os_path_agrees_with_the_writers_twin(raw: str, flavour: str) -> None:
+    resolved = media.resolve_base(raw, flavour)
+    twin = WRITER.media_base(raw, flavour)
+    for parts in [(), ("a.jpg",), ("Sub", "a.jpg")]:
+        assert media._os_path(resolved, parts, flavour) == WRITER._media_os_path(
+            twin, parts, flavour
+        ), (raw, parts)
