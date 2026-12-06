@@ -2895,13 +2895,15 @@ def _attach(database, trans, target, kind, what, handle):
 # M9: link a file already on disk (plan M9). ⛔ A TWIN of the package's
 # ``host/media`` rules, because this file may not import the package;
 # ``tests/unit/test_media_paths.py`` runs both copies over one generated table
-# and asserts they agree. Nothing here copies, moves, renames or downloads a file.
+# and asserts they agree. Nothing here copies, moves or renames a file. The
+# bounded read may make a sync client download a file kept online only.
 # ---------------------------------------------------------------------------
 
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
 SHA256_ATTRIBUTE = "SHA-256"
 NAME_SURROGATE = 0x20000000
 CLOUD_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
+FILE_SUPPORTS_HARD_LINKS = 0x00400000
 MEDIA_CHUNK = 1024 * 1024
 MEDIA_TARGET_KINDS = ("citation", "event", "person")
 
@@ -2928,6 +2930,7 @@ NOT_OWN_NAME = "a part of the path is not that folder's or file's own name"
 MISSING = "the file cannot be found or read"
 NOT_A_FILE = "the path is a folder, not a file"
 SECOND_NAME = "the file has a second name (a hard link)"
+LINKS_UNREPORTED = "the file's drive does not report how many names the file has"
 CLOUD_ONLY = "the file is not stored on this computer (cloud-only)"
 EMPTY = "the file is empty"
 TOO_BIG = "the file is over 100 MB"
@@ -3130,12 +3133,14 @@ def _media_redirected(status, flavour):
 def media_check_file(base, parts, flavour, files, refused, max_bytes=MEDIA_MAX_BYTES):
     """The twin of ``media.check_file``: ``(size, sha256, md5)`` or ``MediaRefused``.
 
-    ``files`` is ``(lstat, listdir, open)``.
+    ``files`` is ``(lstat, listdir, open)``, or ``(lstat, listdir, open,
+    hard_links)`` (#364); with no fourth item a link count of 0 is refused.
     """
     import hashlib
     import stat
 
-    lstat, listdir, opener = files
+    lstat, listdir, opener = files[:3]
+    hard_links = files[3] if len(files) > 3 else None
     media_check_refused(parts, refused, flavour)
     try:
         folder = _media_os_path(base, (), flavour)
@@ -3155,7 +3160,13 @@ def media_check_file(base, parts, flavour, files, refused, max_bytes=MEDIA_MAX_B
             raise MediaRefused(NOT_A_FILE)
         if not stat.S_ISREG(status.st_mode):
             raise MediaRefused(MISSING)
-        if int(status.st_nlink) != 1:
+        links = int(status.st_nlink)
+        if links == 0:
+            # ⭐ The twin of ``media.check_file`` (#364): a 0 is accepted only
+            # where the drive says it cannot hold hard links.
+            if not (flavour == "nt" and _media_no_hard_links(hard_links, folder)):
+                raise MediaRefused(LINKS_UNREPORTED)
+        elif links != 1:
             raise MediaRefused(SECOND_NAME)
         if flavour == "nt" and int(getattr(status, "st_file_attributes", 0) or 0) & (
             CLOUD_ATTRIBUTES
@@ -3197,7 +3208,73 @@ def _media_flavour():
 
 
 def _media_files():
-    return (os.lstat, os.listdir, lambda path: open(path, "rb"))
+    return (os.lstat, os.listdir, lambda path: open(path, "rb"), _media_volume_has_hard_links)
+
+
+def _media_no_hard_links(ask, path):
+    """True only on a definite "no" from the drive. The twin of ``media._no_hard_links``."""
+    if ask is None:
+        return False
+    try:
+        return ask(path) is False
+    except Exception:
+        # ⛔ Y4: an OS error's text carries the full path; it is never read.
+        return False
+
+
+def _media_volume_has_hard_links(path):
+    """The twin of ``media.volume_has_hard_links``: ``True``, ``False`` or ``None``.
+
+    ⭐ Opened with the access ``os.lstat`` uses, so nothing is downloaded. Any
+    failure, and every platform but Windows, is ``None``, which refuses.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+        create = kernel32.CreateFileW
+        create.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create.restype = wintypes.HANDLE
+        volume = kernel32.GetVolumeInformationByHandleW
+        volume.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        volume.restype = wintypes.BOOL
+        close = kernel32.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        # FILE_READ_ATTRIBUTES; share read, write and delete; OPEN_EXISTING;
+        # backup semantics and the reparse point itself, as ``os.lstat`` opens.
+        handle = create(path, 0x80, 0x7, None, 3, 0x02000000 | 0x00200000, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            flags = wintypes.DWORD(0)
+            if not volume(handle, None, 0, None, None, ctypes.byref(flags), None, 0):
+                return None
+            return bool(flags.value & FILE_SUPPORTS_HARD_LINKS)
+        finally:
+            close(handle)
+    except Exception:
+        return None
 
 
 def _media_of(graph):
