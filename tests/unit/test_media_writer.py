@@ -32,6 +32,7 @@ from tests.fixtures.media import (
     install_media_gramps,
     md5_of,
     nt_base,
+    nt_path,
     resolved,
     sha256_of,
 )
@@ -372,6 +373,39 @@ def test_m5_a_private_duplicate_is_generic_at_the_writer(monkeypatch: pytest.Mon
     message = stale(monkeypatch, log, tree, disk, graph())
     assert message == f"media 'm1': {media.ALREADY_HELD}. Nothing was written."
     assert "O9007" not in message
+
+
+_BACKSLASH = chr(92)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "SUB/A.JPG",
+        "Sub" + _BACKSLASH + "a.jpg",
+        "./Sub//a.jpg",
+        nt_path("sub", "A.jpg"),
+    ],
+    ids=["case", "separator", "dotted", "full path"],
+)
+def test_nt_spelling_variants_are_refused_by_the_writer(
+    monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    """M9 fix round 1: ``parse`` no longer folds spellings, so the writer's own
+    identity check is a line that matters. Same digest: one file twice; another
+    digest: that digest."""
+    log = Log()
+    tree, disk = world(log)
+    same = graph(entry(), entry(id="m2", path=other))
+    assert stale(monkeypatch, log, tree, disk, same, validated=False) == (
+        f"media 'm2': {media.SAME_FILE}. Nothing was written."
+    )
+    wrong = "cd" * 32
+    changed = graph(entry(), entry(id="m2", path=other, sha256=wrong))
+    assert stale(monkeypatch, log, tree, disk, changed) == (
+        f"media 'm2': the file changed after it was proposed (SHA-256 now "
+        f"{sha256_of(JPEG)}, proposed {wrong}). Nothing was written."
+    )
 
 
 def test_two_entries_naming_one_file_are_refused_by_the_writer(

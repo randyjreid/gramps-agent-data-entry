@@ -435,3 +435,75 @@ def test_oq4_the_docstring_states_the_exception() -> None:
     text = accessor.resolve_nodes.__doc__ or ""
     assert "ONE stated exception" in text and "_media_held" in text
     assert "media.MEDIA_MAX_BYTES" in text
+
+
+# ---------------------------------------------------------------------------
+# M9 fix round 1: parse compares the path text exactly, so two spellings of one
+# file under nt are refused HERE, by the resolved, flavoured identity.
+# ---------------------------------------------------------------------------
+
+BACKSLASH = chr(92)
+NT_VARIANTS = {
+    "case": "SUB/A.JPG",
+    "separator": "Sub" + BACKSLASH + "a.jpg",
+    "dotted": "./Sub//a.jpg",
+    "full path": nt_path("sub", "A.jpg"),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(NT_VARIANTS))
+def test_nt_spelling_variants_are_refused_at_the_proposal_and_re_resolve(
+    install: Any, variant: str
+) -> None:
+    """With the file's own digest the second entry is the same file: ``SAME_FILE``
+    (``parse``'s one-sha256 refusal is bypassed to reach this guard). With another
+    digest it is refused by that digest. Both at the proposal and the re-resolve."""
+    tree, disk = world()
+    install(tree, disk)
+    other = NT_VARIANTS[variant]
+    citations = (dict(id="c1", gramps_id="C9001"),)
+    same = (entry(), entry(id="m2", path=other))
+    for bound in (False, True):
+        shaped = tuple(dict(e, matched=digest()) for e in same) if bound else same
+        found = accessor._media_states(
+            tree, document.Graph(citations=citations, media=shaped), bound=bound
+        )
+        assert [s.problem for s in found] == [None, media.SAME_FILE], (variant, bound)
+
+    wrong = "cd" * 32
+    unbound = states(graph(entry(), entry(id="m2", path=other, sha256=wrong)))
+    assert unbound[0].problem is None
+    assert unbound[1].problem == (
+        f"the file's SHA-256 is {sha256_of(JPEG)}, the proposal says {wrong}"
+    )
+    rebound = states(
+        graph(
+            entry(matched=digest()),
+            entry(id="m2", path=other, sha256=wrong, matched=digest()),
+        ),
+        bound=True,
+    )
+    assert rebound[1].problem is not None
+    assert rebound[1].problem.startswith("the file changed after it was proposed")
+
+
+def test_posix_names_differing_in_case_each_resolve_to_their_own_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex r1 [P2]'s input end to end: two posix files ``A.jpg`` and ``a.jpg``."""
+    disk = FakeDisk("posix")
+    disk.file("A.jpg", data=b"invented upper")
+    disk.file("a.jpg", data=b"invented lower")
+    tree = MediaTree(Holder("H_C1", "C9001", "citation"), mediapath=disk.root)
+    accessor.bind(FakeDbState(db=tree))
+    monkeypatch.setattr(accessor, "_media_environment", lambda: (disk.file_system(), "posix", None))
+    try:
+        found = states(
+            graph(
+                entry(path="A.jpg", sha256=sha256_of(b"invented upper")),
+                entry(id="m2", path="a.jpg", sha256=sha256_of(b"invented lower")),
+            )
+        )
+    finally:
+        accessor.forget()
+    assert [(s.problem, s.stored) for s in found] == [(None, "A.jpg"), (None, "a.jpg")]

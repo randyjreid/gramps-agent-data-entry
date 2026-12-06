@@ -130,6 +130,25 @@ def test_m7_without_a_resolution_nothing_claims_a_read() -> None:
     assert "(not yet read by Gramps)" in flat(shown)
 
 
+def test_m7_the_default_title_is_the_writers_default_description() -> None:
+    """M9 fix round 1: a stored path joins names with "/", and under posix a
+    backslash is part of a name, so the title splits on "/" only, as the writer's
+    default description does (``checked["stored"].split("/")[-1]``)."""
+    stored = "Sub" + chr(92) + "a.jpg"
+    parsed = document.parse(
+        dict(
+            citations=[dict(id="c1", gramps_id="C9001")],
+            media=[dict(id="m1", path=stored, sha256=A, attach_to=["c1"])],
+        )
+    )
+    state = document.MediaState("m1", matched="cc" * 32, stored=stored, sha256=A)
+    shown = document.preview(parsed, document.Resolution(media=(state,)))
+    assert "        title: " + stored.split("/")[-1] in shown.splitlines()
+    nested = document.MediaState("m1", matched="cc" * 32, stored="Sub/a.jpg", sha256=A)
+    shown = document.preview(parsed, document.Resolution(media=(nested,)))
+    assert "        title: a.jpg" in shown.splitlines()
+
+
 def test_m7_the_footer_stays_true() -> None:
     shown = document.preview(graph(), resolution())
     assert "Nothing already in your tree is modified. Existing objects are only" in shown

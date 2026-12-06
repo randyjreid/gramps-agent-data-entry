@@ -154,11 +154,28 @@ def test_event_and_person_targets_beside_a_citation_parse() -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["Sub/manifest-p1.jpg", "sub\\MANIFEST-P1.JPG", "./Sub//manifest-p1.jpg"],
+    ["Sub/manifest-p1.jpg"],
 )
 def test_two_entries_with_one_path_are_refused(path: str) -> None:
+    """The same text twice. Case and separator variants are refused at resolution:
+    ``test_media_resolution.py::test_nt_spelling_variants_are_refused_at_the_proposal_and_re_resolve``
+    (M9 fix round 1)."""
     message = refused(graph(entry(), entry(id="m2", path=path, sha256=OTHER)))
     assert "'m1' and 'm2' name one path" in message
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("A.jpg", "a.jpg"), ("Sub\\a.jpg", "Sub/a.jpg"), ("Sub/a.jpg", "./Sub//a.jpg")],
+)
+def test_posix_names_differing_in_case_or_holding_a_backslash_parse(
+    first: str, second: str
+) -> None:
+    """M9 fix round 1 (Codex r1 [P2]): ``parse`` does not know the host's flavour,
+    and under posix these are two files, so it does not call them one path."""
+    parsed = document.parse(graph(entry(path=first), entry(id="m2", path=second, sha256=OTHER)))
+    assert [one["path"] for one in parsed.media] == [first, second]
+    assert document.media_lexical_key(first) != document.media_lexical_key(second)
 
 
 def test_two_entries_with_one_sha256_are_refused_in_any_case() -> None:

@@ -27,6 +27,7 @@ from tests.fixtures.media import (
     md5_of,
     nt_base,
     nt_path,
+    posix_base,
 )
 
 DIGEST = "ab" * 32
@@ -86,7 +87,11 @@ def test_m8_a_media_object_is_found_without_naming_its_kind(bind: Any) -> None:
     assert accessor.read_record("O9001").kind == "media"
 
 
-def test_m8_a_full_stored_path_shows_only_its_file_name(bind: Any) -> None:
+def test_m8_a_full_stored_path_shows_only_its_file_name(
+    bind: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M9 fix round 1: the read takes the host's flavour; this is the nt case.
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "nt")
     tree = MediaTree(held=(held(path=nt_path("Sub", "oath.jpg"), description=""),))
     bind(tree)
     record = accessor.read_record("O9001", "media")
@@ -229,7 +234,11 @@ def test_m8_a_citation_with_no_media_has_an_empty_section(bind: Any) -> None:
     assert found.matches == () and found.matched == 0
 
 
-def test_m8_a_citations_absolute_media_path_is_its_file_name(bind: Any) -> None:
+def test_m8_a_citations_absolute_media_path_is_its_file_name(
+    bind: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M9 fix round 1: the read takes the host's flavour; this is the nt case.
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "nt")
     tree = MediaTree(
         Holder("H_C1", "C9001", "citation", refs=(FakeMediaRef("H_O1"),)),
         held=(held(path=nt_base() + "\\oath.jpg"),),
@@ -237,6 +246,53 @@ def test_m8_a_citations_absolute_media_path_is_its_file_name(bind: Any) -> None:
     bind(tree)
     (row,) = section(accessor.read_record("C9001", "citation"), "media").matches
     assert row.detail["path"] == "oath.jpg" and row.detail["absolute"] is True
+
+
+_BACKSLASH = chr(92)
+_DRIVE_ROOTED = "C" + ":" + "/x.jpg"
+"""A name a posix folder called ``C:`` can hold; assembled, as the guard requires."""
+
+
+@pytest.mark.parametrize(
+    "stored", [_DRIVE_ROOTED, _BACKSLASH + "x.jpg", "Sub" + _BACKSLASH + "x.jpg"]
+)
+def test_m8_under_posix_a_name_holding_a_backslash_or_colon_is_relative(
+    bind: Any, monkeypatch: pytest.MonkeyPatch, stored: str
+) -> None:
+    """M9 fix round 1: under posix these are relative names, shown in full."""
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "posix")
+    bind(MediaTree(held=(held(path=stored, description=""),)))
+    record = accessor.read_record("O9001", "media")
+    assert record.detail["path"] == stored and "absolute" not in record.detail
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [(_DRIVE_ROOTED, "x.jpg"), (_BACKSLASH + "x.jpg", "x.jpg"), ("Sub/x.jpg", "Sub/x.jpg")],
+)
+def test_m8_under_nt_an_anchored_path_keeps_its_file_name_only(
+    bind: Any, monkeypatch: pytest.MonkeyPatch, stored: str, shown: str
+) -> None:
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "nt")
+    bind(MediaTree(held=(held(path=stored, description=""),)))
+    record = accessor.read_record("O9001", "media")
+    assert record.detail["path"] == shown
+    assert record.detail.get("absolute", False) is (shown != stored)
+
+
+def test_m8_a_posix_absolute_path_keeps_its_file_name_only(
+    bind: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(accessor, "_read_flavour", lambda: "posix")
+    bind(MediaTree(held=(held(path=posix_base() + "/Sub/oath.jpg", description=""),)))
+    record = accessor.read_record("O9001", "media")
+    assert record.detail["path"] == "oath.jpg" and record.detail["absolute"] is True
+
+
+def test_the_reads_flavour_follows_the_host() -> None:
+    import os
+
+    assert accessor._read_flavour() == ("nt" if os.name == "nt" else "posix")
 
 
 # ---------------------------------------------------------------------------
